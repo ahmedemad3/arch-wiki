@@ -2,7 +2,7 @@
 
 > **Framework-agnostic architecture documentation skill** — Automatically sync your API modules, endpoints, Docker topology, SQL queries, permissions, and Swagger spec into a beautiful interactive HTML dashboard.
 
-[![Version](https://img.shields.io/badge/version-2.2.1-blue.svg)](https://github.com/ahmedemad3/arch-wiki/releases)
+[![Version](https://img.shields.io/badge/version-2.3.0-blue.svg)](https://github.com/ahmedemad3/arch-wiki/releases)
 [![Works with Antigravity](https://img.shields.io/badge/Antigravity-✓-blue)](#setup-in-antigravity)
 [![Works with Claude Code](https://img.shields.io/badge/Claude_Code-✓-orange)](#setup-in-claude-code--cursor)
 [![Works with Cursor](https://img.shields.io/badge/Cursor-✓-purple)](#setup-in-claude-code--cursor)
@@ -67,13 +67,14 @@ Beyond serving as an interactive dashboard, `architecture.json` acts as a **mach
 | **Rust** | **Axum / Actix-web** | `Cargo.toml` detection, Axum `.route(..., get().post())` chains & Actix-web `#[get]`/`#[post]` attributes + `web::scope(...)` |
 | **Frontend (Full-Stack & Standalone)** | **Angular**, **React / Next.js**, **Vue / Nuxt** | UI routes & auth guards (`*.routes.ts`, Next.js `app/**/page.tsx`, React Router, Vue Router, Nuxt `pages/`), State (`NgRx`, `Zustand`, `Redux`, `Pinia`, `TanStack Query`), UI Kits (`Tailwind`, `Angular Material`, `PrimeNG`, `MUI`, `shadcn/ui`, `Vuetify`), **Screen-to-API Auto-Linking**, & **Broken API Call Detection** in `--check` |
 
-> **Built-in Production Capabilities (v2.2.1):**
+> **Built-in Production Capabilities (v2.3.0):**
+> - **Frontend ↔ Backend Contract Hub (`sec-frontend` Page Cards):** Traces **Page → Service/Store/SDK → Backend API** (up to 2 import hops + `@hey-api/openapi-ts` SDK symbol matching + Vue `config/routes.ts` screens). Renders **Page Cards** with live search & filter pills (`Synced` / `Mismatch` / `Broken` / `Protected Only`), showing **FE URL → `[METHOD]` BE URL**, **Jump-to-Module button**, **Path / Query / Body / Response Schemas (FE vs BE)**, **Success & Error HTTP Status Codes**, **Mismatch warnings**, and a collapsible **Shared / Unassigned Service Calls** section.
 > - **Full-Stack Frontend & Screen-to-API Auto-Linking:** Scans **Angular**, **React / Next.js** (incl. TanStack Router & `@hey-api/openapi-ts` SDKs), and **Vue / Nuxt** apps (standalone or inside a monorepo), maps UI screens directly to the Backend API endpoints they call (`ep.pages` & `permissions.adminPages`), and catches **Broken Frontend → Backend API Calls** during `--check`.
 > - **Non-Destructive Smart `--sync` Merge:** Re-scans your codebase and merges new/removed endpoints, Docker services, schemas, and queries while **preserving AI/human enrichments** (custom descriptions, `adminPages`, linked SQL endpoints, and custom schemas). Use `--init` / `--rescan` for a full clean rebuild.
 > - **Real Data Schema Extraction (`swaggerSchemas.schemas` → Live Swagger UI):** Automatically extracts request/response models + typed `properties` from **OpenAPI/Swagger YAML & JSON** (`openapi.yaml`, `doc/API.yaml`, `swagger.json`), **Prisma** (`schema.prisma`), **Pydantic `BaseModel` / `SQLModel`**, **Protobuf `.proto`**, **Eloquent Models / `FormRequest`**, and **TypeScript DTOs** (`*.dto.ts`, `*.schema.ts`).
 > - **Realtime & RPC Protocol Discovery (`realtimeAndRpc` + UI Tab):** Extracts and visualizes **WebSockets** (FastAPI `@*.websocket`, NestJS `@SubscribeMessage`, Socket.IO), **GraphQL** (`*.graphql`/`*.gql` SDL + `@Query`/`@Mutation`/`@Subscription`), and **gRPC / gRPC-Gateway** (`*.proto` brace-balanced `service { rpc ... }` + `google.api.http` REST mappings).
 > - **Real SQL & ORM Extraction & Multi-Language Async Messaging:** Extracts Java (`@Query`/JPQL/Native/CTE), Node.js (**Prisma**, **Mongoose**, **TypeORM** + injected `*Repository`/`*Model`, raw `pool.query`), Python (**SQLAlchemy**, **Django ORM**), **PHP/Eloquent**, and **Go SQL**, plus Kafka, RabbitMQ, JMS, SQS, BullMQ, KafkaJS, Celery, and FastStream.
-> - **CI Drift Gate (`--check`), Multi-Harness Installer & Cross-Platform CI:** Read-only `--check` (`exit 1` on endpoint/infra/permission/broken-frontend-call drift); installs cleanly into Antigravity (`~/.gemini/config/skills` + legacy), Claude Code, Cursor, Codex, and OpenCode; verified by **117 automated `pytest` tests** across Linux & Windows (Python 3.11 & 3.12).
+> - **CI Drift Gate (`--check`), Multi-Harness Installer & Cross-Platform CI:** Read-only `--check` (`exit 1` on endpoint/infra/permission/broken-frontend-call drift); installs cleanly into Antigravity (`~/.gemini/config/skills` + legacy), Claude Code, Cursor, Codex, and OpenCode; verified by **120 automated `pytest` tests** across Linux & Windows (Python 3.11 & 3.12).
 
 ---
 

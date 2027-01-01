@@ -3493,11 +3493,70 @@ def _norm_api_path(p):
     return p
 
 
+def _join_ep_full(base_path, ep_path):
+    """Join module basePath and endpoint path without double slashes."""
+    bp = (base_path or '').strip()
+    rp = (ep_path or '/').strip()
+    if rp.startswith(('http://', 'https://')):
+        return rp
+    if bp and bp != '/' and rp.startswith(bp) and (len(rp) == len(bp) or rp[len(bp)] in ('/', '?')):
+        return re.sub(r'/{2,}', '/', rp) or '/'
+    if rp == '/' or not rp:
+        return re.sub(r'/{2,}', '/', bp).rstrip('/') or '/'
+    if bp and bp != '/':
+        full = bp.rstrip('/') + '/' + rp.lstrip('/')
+    else:
+        full = '/' + rp.lstrip('/')
+    return re.sub(r'/{2,}', '/', full) or '/'
+
+
+def _extract_path_params(url):
+    """Extract parameter names from /users/{id}, /users/:id, or /users/${id}."""
+    params, seen = [], set()
+    for m in re.finditer(r'\$\{([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\}|\{([A-Za-z_]\w*)\}|:([A-Za-z_]\w*)', url or ''):
+        name = (m.group(1) or m.group(2) or m.group(3) or '').split('.')[-1]
+        if name and name not in seen:
+            seen.add(name)
+            params.append(name)
+    return params
+
+
+def _extract_query_keys_from_url(url):
+    """Extract query parameter names from a URL string like /songs?page=1&sort=asc."""
+    if not url or '?' not in url:
+        return []
+    qs = url.split('?', 1)[1].split('#', 1)[0]
+    keys, seen = [], set()
+    for part in qs.split('&'):
+        k = part.split('=', 1)[0].strip()
+        k = re.sub(r'[^A-Za-z0-9_.\-]', '', k)
+        if k and k not in seen:
+            seen.add(k)
+            keys.append(k)
+    return keys
+
+
+def _extract_object_keys(snippet):
+    """Extract top-level object property keys from a JS/TS literal like { skip: 0, limit: 100 }."""
+    if not snippet:
+        return []
+    keys, seen = [], set()
+    for m in re.finditer(r'(?:^|[,{\n])\s*[\'"]?([A-Za-z_]\w*)[\'"]?\s*(?::|,|}|$)', snippet):
+        k = m.group(1)
+        if k in ('true', 'false', 'null', 'undefined', 'return', 'const', 'let', 'var', 'await', 'async', 'new'):
+            continue
+        if k not in seen:
+            seen.add(k)
+            keys.append(k)
+    return keys[:12]
+
+
 def _scan_frontend(root):
     """Scan Angular, React / Next.js, and Vue / Nuxt apps (standalone or inside a monorepo).
 
     Extracts: frameworks, stateManagement, uiLibraries, routes (with auth guards),
-    apiCalls (HTTP calls made by UI screens/services), and brokenApiCalls (filled by linker).
+    apiCalls (with query/body/response hints + resolved Page->Service->API provenance),
+    and brokenApiCalls / pageContracts / unassignedCalls (filled by _link_frontend_to_backend).
     """
     fe_roots = []
     seen_roots = set()
@@ -3551,10 +3610,18 @@ def _scan_frontend(root):
             dirs[:] = []
 
     if not fe_roots:
-        return {'frameworks': [], 'stateManagement': [], 'uiLibraries': [], 'routes': [], 'apiCalls': [], 'brokenApiCalls': []}
+        return {'frameworks': [], 'stateManagement': [], 'uiLibraries': [], 'routes': [], 'apiCalls': [], 'brokenApiCalls': [], 'pageContracts': [], 'unassignedCalls': []}
 
     routes, api_calls = [], []
     seen_routes, seen_calls = set(), set()
+
+    # Provenance maps for Page -> Service/Store/SDK -> API Call resolution
+    file_code_map = {}          # rel -> stripped code
+    file_fe_root = {}           # rel -> fe_root
+    file_imports = {}           # rel -> set(imported_rel)
+    file_calls_idx = {}         # rel -> list(call_idx)
+    symbol_calls_idx = {}       # "Class.method" -> list(call_idx)
+    component_file_map = {}     # lower stem -> list(rel)
 
     def _add_route(path, component, fw_name, rel_file, guards=None, lazy=False):
         norm_p = '/' + '/'.join(s for s in (path or '').split('/') if s)
@@ -3567,19 +3634,74 @@ def _scan_frontend(root):
             'file': rel_file, 'guards': list(guards or []), 'lazy': bool(lazy),
         })
 
-    def _add_call(method, url, caller, rel_file):
-        clean_url = (url or '').split('?')[0].strip()
+    def _add_call(method, url, caller, rel_file, symbol=None, query_params=None, body_fields=None, response_type=None):
+        raw_url = (url or '').strip()
+        clean_url = raw_url.split('?', 1)[0].split('#', 1)[0].strip()
         if not clean_url or clean_url.startswith('#') or clean_url.endswith(('.png', '.svg', '.css', '.ico')):
             return
         norm_u = _norm_api_path(clean_url)
+        qps = list(dict.fromkeys(_extract_query_keys_from_url(raw_url) + list(query_params or [])))
+        bfs = list(dict.fromkeys(list(body_fields or [])))
         key = (method.upper(), norm_u, caller)
         if key in seen_calls:
+            idx = seen_calls[key] if isinstance(seen_calls, dict) else None
             return
+        idx = len(api_calls)
         seen_calls.add(key)
-        api_calls.append({
+        call_obj = {
             'method': method.upper(), 'path': clean_url, 'normalizedPath': norm_u,
             'caller': caller, 'file': rel_file,
-        })
+        }
+        if symbol:
+            call_obj['symbol'] = symbol
+        if qps:
+            call_obj['queryParams'] = qps[:12]
+        if bfs:
+            call_obj['bodyFields'] = bfs[:12]
+        if response_type:
+            call_obj['responseType'] = response_type
+        api_calls.append(call_obj)
+        file_calls_idx.setdefault(rel_file, []).append(idx)
+        if symbol:
+            symbol_calls_idx.setdefault(symbol, []).append(idx)
+
+    def _enclosing_class_method(code_txt, pos):
+        """Find enclosing `ClassName` + `methodName` for a call position in TS/JS classes."""
+        cls_m = None
+        for cm in re.finditer(r'\bclass\s+([A-Z]\w*)\b', code_txt[:pos]):
+            cls_m = cm.group(1)
+        if not cls_m:
+            return None
+        meth_m = None
+        for mm in re.finditer(r'(?:public\s+|private\s+|protected\s+)?(?:static\s+)?(?:async\s+)?([a-zA-Z_]\w*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*\{', code_txt[:pos]):
+            name = mm.group(1)
+            if name not in ('if', 'for', 'while', 'switch', 'catch', 'constructor', 'function'):
+                meth_m = name
+        return f"{cls_m}.{meth_m}" if meth_m else None
+
+    def _resolve_ts_import(src_rel, spec, fe_r, all_rels):
+        """Resolve a relative or @/ alias import path to a known rel file."""
+        if not spec or (not spec.startswith(('.', '@/')) and not spec.startswith('~/')):
+            return None
+        if spec.startswith(('@/', '~/')):
+            tail = spec[2:]
+            base_cands = [
+                os.path.join(fe_r, 'src', tail),
+                os.path.join(fe_r, 'resources', 'assets', 'js', tail),
+                os.path.join(fe_r, tail),
+            ]
+        else:
+            src_dir = os.path.dirname(os.path.join(root, src_rel))
+            base_cands = [os.path.join(src_dir, spec)]
+        exts = ('', '.ts', '.tsx', '.js', '.jsx', '.vue', '/index.ts', '/index.tsx', '/index.js', '/index.jsx')
+        for bc in base_cands:
+            for ext in exts:
+                cand = os.path.normpath(bc + ext)
+                if cand.startswith(os.path.normpath(root)):
+                    crel = os.path.relpath(cand, root).replace('\\', '/')
+                    if crel in all_rels:
+                        return crel
+        return None
 
     for fe_root, fe_fws in fe_roots:
         is_angular = 'Angular' in fe_fws
@@ -3599,6 +3721,10 @@ def _scan_frontend(root):
                 rel = os.path.relpath(fp, root).replace('\\', '/')
                 rel_fe = os.path.relpath(fp, fe_root).replace('\\', '/')
                 code = _js_strip_comments(_read(fp))
+                file_code_map[rel] = code
+                file_fe_root[rel] = fe_root
+                stem_low = os.path.splitext(f)[0].lower()
+                component_file_map.setdefault(stem_low, []).append(rel)
 
                 # 1. Next.js App Router (app/**/page.tsx) & Pages Router (pages/**/*.tsx)
                 if is_next and re.match(r'^(?:src/)?app/(?:.*/)?page\.(?:tsx|ts|jsx|js)$', rel_fe):
@@ -3668,16 +3794,114 @@ def _scan_frontend(root):
                 # 6. Frontend HTTP API calls (Angular HttpClient, Axios, fetch, $fetch/useFetch, @hey-api/openapi-ts SDK)
                 stem = re.sub(r'\.(?:component|service|page|view|store|api|client|gen)$', '', os.path.splitext(f)[0], flags=re.IGNORECASE)
                 caller_name = stem.replace('-', ' ').replace('_', ' ').title().replace(' ', '') or 'App'
-                for cm in re.finditer(r'\b(?:this\.http|httpClient|http|api|client|axios)\.(get|post|put|patch|delete)\s*(?:<[^>]*>)?\s*\(\s*[`\'"]([^`\'"]+)[`\'"]', code):
-                    _add_call(cm.group(1), cm.group(2), caller_name, rel)
-                for om in re.finditer(r'(?:\b(?:this\.http|httpClient|http|api|client|axios|__client)|\([^)]*\bclient\))\.(get|post|put|patch|delete)\s*(?:<[\s\S]{0,160}?>)?\s*\(\s*\{([\s\S]{0,450}?)\}\s*\)', code):
-                    um = re.search(r"\burl\s*:\s*[`'\"]([^`'\"]+)[`'\"]", om.group(2))
+                for cm in re.finditer(r'\b(?:this\.http|httpClient|http|api|client|axios)\.(get|post|put|patch|delete)\s*(?:<([^>]{1,80})>)?\s*\(\s*[`\'"]([^`\'"]+)[`\'"]\s*(?:,\s*(\{[\s\S]{0,220}?\}|[a-zA-Z_]\w*))?', code):
+                    meth, rtype, url, arg2 = cm.group(1), (cm.group(2) or '').strip() or None, cm.group(3), (cm.group(4) or '').strip()
+                    qps, bfs = [], []
+                    if meth.upper() == 'GET' and arg2.startswith('{'):
+                        pm_obj = re.search(r'\bparams\s*:\s*\{([^}]{0,180})\}', arg2)
+                        qps = _extract_object_keys(pm_obj.group(1)) if pm_obj else _extract_object_keys(arg2)
+                    elif meth.upper() in ('POST', 'PUT', 'PATCH') and arg2:
+                        bfs = _extract_object_keys(arg2) if arg2.startswith('{') else [arg2]
+                    sym = _enclosing_class_method(code, cm.start())
+                    _add_call(meth, url, caller_name, rel, symbol=sym, query_params=qps, body_fields=bfs, response_type=rtype)
+
+                for om in re.finditer(r'(?:\b(?:this\.http|httpClient|http|api|client|axios|__client)|\([^)]*\bclient\))\.(get|post|put|patch|delete)\s*(?:<([\s\S]{0,160}?)>)?\s*\(\s*\{([\s\S]{0,450}?)\}\s*\)', code):
+                    um = re.search(r"\burl\s*:\s*[`'\"]([^`'\"]+)[`'\"]", om.group(3))
                     if um:
-                        _add_call(om.group(1), um.group(1), caller_name, rel)
-                for fm in re.finditer(r'\b(?:\$fetch|useFetch|fetch)\s*(?:<[^>]*>)?\s*\(\s*[`\'"]([^`\'"]+)[`\'"](?:\s*,\s*\{([^}]{0,180})\})?', code):
-                    url, opts = fm.group(1), fm.group(2) or ''
+                        gen = (om.group(2) or '').strip()
+                        rtype = gen.split(',')[0].strip() if gen else None
+                        opts_txt = om.group(3)
+                        pm_obj = re.search(r'\b(?:query|params)\s*:\s*\{([^}]{0,180})\}', opts_txt)
+                        bm_obj = re.search(r'\bbody\s*:\s*(?:\{([^}]{0,180})\}|([A-Za-z_]\w*))', opts_txt)
+                        qps = _extract_object_keys(pm_obj.group(1)) if pm_obj else []
+                        bfs = _extract_object_keys(bm_obj.group(1)) if (bm_obj and bm_obj.group(1)) else ([bm_obj.group(2)] if (bm_obj and bm_obj.group(2)) else [])
+                        sym = _enclosing_class_method(code, om.start())
+                        _add_call(om.group(1), um.group(1), caller_name, rel, symbol=sym, query_params=qps, body_fields=bfs, response_type=rtype)
+
+                for fm in re.finditer(r'\b(?:\$fetch|useFetch|fetch)\s*(?:<([^>]{1,80})>)?\s*\(\s*[`\'"]([^`\'"]+)[`\'"](?:\s*,\s*\{([\s\S]{0,220}?)\})?', code):
+                    rtype, url, opts = (fm.group(1) or '').strip() or None, fm.group(2), fm.group(3) or ''
                     mm = re.search(r"method\s*:\s*['\"]([A-Za-z]+)['\"]", opts)
-                    _add_call(mm.group(1) if mm else 'GET', url, caller_name, rel)
+                    bm_obj = re.search(r'\bbody\s*:\s*(?:JSON\.stringify\s*\(\s*)?(?:\{([^}]{0,160})\}|([A-Za-z_]\w*))', opts)
+                    bfs = _extract_object_keys(bm_obj.group(1)) if (bm_obj and bm_obj.group(1)) else ([bm_obj.group(2)] if (bm_obj and bm_obj.group(2)) else [])
+                    sym = _enclosing_class_method(code, fm.start())
+                    _add_call(mm.group(1) if mm else 'GET', url, caller_name, rel, symbol=sym, body_fields=bfs, response_type=rtype)
+
+    # Build lightweight import graph across all scanned FE files
+    all_rels = set(file_code_map.keys())
+    for rel, code in file_code_map.items():
+        fe_r = file_fe_root[rel]
+        imps = set()
+        for im in re.finditer(r"""(?:import|export)\s+(?:type\s+)?(?:[\s\S]{0,160}?\s+from\s+)?['"]([^'"]+)['"]""", code):
+            target = _resolve_ts_import(rel, im.group(1), fe_r, all_rels)
+            if target and target != rel:
+                imps.add(target)
+        for im in re.finditer(r"""import\s*\(\s*['"]([^'"]+)['"]\s*\)""", code):
+            target = _resolve_ts_import(rel, im.group(1), fe_r, all_rels)
+            if target and target != rel:
+                imps.add(target)
+        file_imports[rel] = imps
+
+    # Resolve Page/Route -> Service/Store/SDK -> API call indices (up to 2 import hops + direct SDK symbol match)
+    sdk_call_re = re.compile(r'\b([A-Z]\w*Service)\.([a-zA-Z_]\w*)\s*\(')
+    for rt in routes:
+        comp = rt.get('component', '')
+        comp_low = comp.lower()
+        seed_files = []
+        # Prefer dedicated screen/component file matching route component name (e.g. Home -> HomeScreen.vue)
+        for cand_stem in (comp_low, f"{comp_low}screen", f"{comp_low}view", f"{comp_low}page", f"{comp_low}component", f"{comp_low}.component", f"{comp_low}.page"):
+            for mrel in component_file_map.get(cand_stem, []):
+                if mrel not in seed_files:
+                    seed_files.append(mrel)
+        # Include the route definition file itself when it's a page file (Next.js/Nuxt/TanStack/single-file)
+        rfile = rt.get('file', '')
+        if rfile and rfile not in seed_files:
+            if not re.search(r'(?:^|/)(?:routes|router|app\.routes|index)\.(?:ts|js)$', rfile, re.IGNORECASE):
+                seed_files.append(rfile)
+        if not seed_files and rfile:
+            seed_files.append(rfile)
+
+        visited = set(seed_files)
+        frontier = list(seed_files)
+        for _ in range(2):
+            nxt = []
+            for cur in frontier:
+                for tgt in file_imports.get(cur, ()):
+                    if tgt not in visited:
+                        visited.add(tgt)
+                        nxt.append(tgt)
+            frontier = nxt
+
+        call_idxs = []
+        seen_idx = set()
+        # 1. Direct OpenAPI-TS / Class SDK method references in the page & its imports (precise!)
+        has_sdk_hit = False
+        for vf in seed_files:
+            for sm in sdk_call_re.finditer(file_code_map.get(vf, '')):
+                sym_key = f"{sm.group(1)}.{sm.group(2)}"
+                for ci in symbol_calls_idx.get(sym_key, ()):
+                    has_sdk_hit = True
+                    if ci not in seen_idx:
+                        seen_idx.add(ci)
+                        call_idxs.append(ci)
+        # 2. Direct HTTP calls inside seed files & 2-hop imported services/stores (skip barrel SDK files if SDK matched)
+        for vf in sorted(visited):
+            if vf.endswith('.gen.ts') and has_sdk_hit:
+                continue
+            if vf.endswith('.gen.ts') and not has_sdk_hit:
+                # Only pull specific SDK calls referenced by this page, never dump the entire sdk.gen.ts onto every page
+                continue
+            for ci in file_calls_idx.get(vf, ()):
+                if ci not in seen_idx:
+                    seen_idx.add(ci)
+                    call_idxs.append(ci)
+
+        rt['callIndices'] = call_idxs
+        if seed_files and re.search(r'(?:^|/)(?:routes|router|app\.routes)\.(?:ts|js)$', rfile, re.IGNORECASE):
+            rt['componentFile'] = seed_files[0]
+        for ci in call_idxs:
+            pgs = api_calls[ci].setdefault('pages', [])
+            if comp and comp not in pgs:
+                pgs.append(comp)
 
     return {
         'frameworks': frameworks,
@@ -3686,50 +3910,395 @@ def _scan_frontend(root):
         'routes': routes,
         'apiCalls': api_calls,
         'brokenApiCalls': [],
+        'pageContracts': [],
+        'unassignedCalls': [],
     }
 
 
-def _link_frontend_to_backend(frontend, modules, permissions):
-    """Link discovered Frontend API calls to Backend endpoints (ep['pages'], permissions.adminPages)
+def _extract_backend_contract(root, fw, mod, ep, full_path, file_cache):
+    """Extract real params, body/response schema hints, and HTTP status codes for a Backend endpoint."""
+    path_params = _extract_path_params(full_path)
+    query_params, req_body, res_schema = [], None, None
+    success_codes, error_codes = [], []
+    method = ep.get('method', 'GET').upper()
+    be_file = (mod.get('files') or [None])[0]
+
+    code = ''
+    if be_file:
+        if be_file not in file_cache:
+            fp = os.path.join(root, be_file)
+            if not os.path.isfile(fp) and '/' not in be_file and '\\' not in be_file:
+                if '__basename_index__' not in file_cache:
+                    idx_map = {}
+                    for wr, wdirs, wfls in os.walk(root):
+                        wdirs[:] = [d for d in wdirs if d not in _GENERATED_DIRS and d not in ('venv', '.venv', '__pycache__', 'tests', 'test', 'alembic', 'migrations')]
+                        for wf in wfls:
+                            idx_map.setdefault(wf, os.path.join(wr, wf))
+                    file_cache['__basename_index__'] = idx_map
+                fp = file_cache['__basename_index__'].get(be_file, fp)
+            resolved_rel = os.path.relpath(fp, root).replace('\\', '/') if os.path.isfile(fp) else be_file
+            file_cache[be_file] = (resolved_rel, _read(fp) if os.path.isfile(fp) else '')
+        cached_val = file_cache[be_file]
+        if isinstance(cached_val, tuple):
+            be_file, code = cached_val
+        else:
+            code = cached_val
+
+    def _add_unique(lst, val):
+        if val is not None and val not in lst:
+            lst.append(val)
+
+    # Locate handler snippet near the endpoint decorator/path in the backend file
+    ep_leaf = (ep.get('path') or '/').strip()
+    snippet = ''
+    if code:
+        pos = -1
+        # Prefer exact decorator + HTTP method match (avoids landing at line 0 when ep_leaf == '/')
+        dec_pat = re.search(r'(?:@|->|\.)\s*' + re.escape(method) + r'\s*\(\s*[\'"`]' + re.escape(ep_leaf) + r'[\'"`]', code, re.IGNORECASE)
+        if dec_pat:
+            pos = dec_pat.start()
+        elif ep_leaf and ep_leaf != '/':
+            pos = code.find(ep_leaf)
+            if pos == -1 and len(ep_leaf) > 1:
+                pos = code.find(ep_leaf.strip('/'))
+        if pos == -1:
+            pos = 0
+        snippet = code[max(0, pos - 40):min(len(code), pos + 1600)]
+
+    if fw in ('fastapi', 'django', 'flask') and snippet:
+        # Restrict decorator scan to text before `def ...` so the next route's status_code/response_model never leaks in
+        def_pos = snippet.find('def ')
+        dec_head = snippet[:def_pos] if def_pos != -1 else snippet[:240]
+        rm = re.search(r'response_model\s*=\s*([A-Za-z_][\w\[\]|]+(?:\s*\|\s*[A-Za-z_][\w\[\]]+)*)', dec_head)
+        if rm:
+            res_schema = rm.group(1).strip()
+        sc = re.search(r'status_code\s*=\s*(?:status\.HTTP_)?(\d{3})', dec_head)
+        if sc:
+            _add_unique(success_codes, int(sc.group(1)))
+        # Limit handler body snippet to before next `@router.`/`@app.` decorator
+        sig_m = re.search(r'(?:async\s+)?def\s+\w+\s*\(([\s\S]*?)\)\s*(?:->\s*([^:\n]+))?:', snippet)
+        handler_body = snippet[sig_m.start():] if sig_m else snippet
+        nxt_dec = re.search(r'\n@(?:router|app|api)\.', handler_body[5:])
+        if nxt_dec:
+            handler_body = handler_body[:5 + nxt_dec.start()]
+        if sig_m:
+            if not res_schema and sig_m.group(2):
+                rt = sig_m.group(2).strip()
+                if rt not in ('Any', 'None', 'dict', 'Response'):
+                    res_schema = rt
+            sig_body = sig_m.group(1)
+            skip_names = {'self', 'cls', 'session', 'db', 'request', 'response', 'current_user', 'form_data', 'background_tasks'} | set(path_params)
+            # Split top-level comma-separated parameters respecting nested [] and ()
+            parts, cur, depth = [], [], 0
+            for ch in sig_body:
+                if ch in '([{':
+                    depth += 1
+                elif ch in ')]}':
+                    depth = max(0, depth - 1)
+                elif ch == ',' and depth == 0:
+                    parts.append(''.join(cur).strip())
+                    cur = []
+                    continue
+                cur.append(ch)
+            if cur:
+                parts.append(''.join(cur).strip())
+            for part in parts:
+                pm = re.match(r'([a-zA-Z_]\w*)\s*:\s*([^=]+?)(?:\s*=\s*([\s\S]+))?$', part)
+                if not pm:
+                    continue
+                pname, ptype, pdef = pm.group(1).strip(), pm.group(2).strip(), (pm.group(3) or '').strip()
+                if pname in skip_names or 'SessionDep' in ptype or 'CurrentUser' in ptype or 'Depends(' in pdef or 'Depends(' in ptype or 'Security(' in pdef:
+                    continue
+                if 'OAuth2PasswordRequestForm' in ptype:
+                    req_body = 'OAuth2 Form (username, password)'
+                elif 'Query(' in pdef or 'Query(' in ptype or re.fullmatch(r'(?:str|int|float|bool)(?:\s*\|\s*None)?', ptype):
+                    _add_unique(query_params, pname)
+                elif re.match(r'^[A-Z][A-Za-z0-9_]*$', ptype.split('|')[0].strip()):
+                    req_body = ptype.strip()
+        # Explicit HTTPException codes inside handler body
+        for hm in re.finditer(r'HTTPException\s*\([^)]*status_code\s*=\s*(?:status\.HTTP_)?(\d{3})', handler_body):
+            _add_unique(error_codes, int(hm.group(1)))
+
+    elif fw in ('nestjs', 'express', 'fastify') and snippet:
+        bm = re.search(r'@Body\s*\([^)]*\)\s*\w+\s*:\s*([A-Za-z_][\w<>, ]*)', snippet)
+        if bm:
+            req_body = bm.group(1).strip()
+        for qm in re.finditer(r'@Query\s*\(\s*[\'"]?([A-Za-z_]\w*)?[\'"]?\s*\)(?:\s*(\w+))?', snippet):
+            _add_unique(query_params, qm.group(1) or qm.group(2))
+        for qm in re.finditer(r'req\.query\.([A-Za-z_]\w*)', snippet):
+            _add_unique(query_params, qm.group(1))
+        rbm = re.search(r'const\s*\{([^}]+)\}\s*=\s*req\.body', snippet)
+        if rbm:
+            req_body = ', '.join(_extract_object_keys('{' + rbm.group(1) + '}'))
+        hm = re.search(r'@HttpCode\s*\(\s*(?:HttpStatus\.)?(\w+|\d{3})\s*\)', snippet)
+        if hm and hm.group(1).isdigit():
+            _add_unique(success_codes, int(hm.group(1)))
+        for am in re.finditer(r'@ApiResponse\s*\(\s*\{[^}]*status\s*:\s*(\d{3})', snippet):
+            code_i = int(am.group(1))
+            _add_unique(success_codes if code_i < 400 else error_codes, code_i)
+        for rs in re.finditer(r'\.status\s*\(\s*(\d{3})\s*\)', snippet):
+            code_i = int(rs.group(1))
+            _add_unique(success_codes if code_i < 400 else error_codes, code_i)
+        exc_map = {'BadRequestException': 400, 'UnauthorizedException': 401, 'ForbiddenException': 403, 'NotFoundException': 404, 'ConflictException': 409, 'UnprocessableEntityException': 422}
+        for ename, ecode in exc_map.items():
+            if ename in snippet:
+                _add_unique(error_codes, ecode)
+
+    elif fw == 'laravel' and code:
+        # Resolve Laravel Controller file from route declaration (use full_path when ep_leaf is '/')
+        full_raw = (full_path or ep_leaf).lstrip('/')
+        leaf_raw = ep_leaf.lstrip('/')
+        short_full = re.sub(r'^api(?:/v\d+)?/', '', full_raw)
+        short_leaf = re.sub(r'^api(?:/v\d+)?/', '', leaf_raw)
+        route_pat = None
+        for cand_leaf in dict.fromkeys([short_full, full_raw, short_leaf, leaf_raw, '/' + short_full]):
+            if not cand_leaf or cand_leaf == '/':
+                continue
+            route_pat = re.search(r"Route::" + re.escape(method) + r"\s*\(\s*['\"]" + re.escape(cand_leaf) + r"['\"][^\n;]{0,160}", code, re.IGNORECASE)
+            if route_pat:
+                break
+        ctrl_snippet = ''
+        if route_pat:
+            cm = re.search(r"([A-Z][A-Za-z0-9_]+Controller)::class", route_pat.group(0))
+            if cm:
+                ctrl_name = cm.group(1) + '.php'
+                ckey = f'__ctrl__:{ctrl_name}'
+                if ckey not in file_cache:
+                    found_ctrl = ''
+                    for cr, _, cfls in os.walk(root):
+                        if ctrl_name in cfls:
+                            found_ctrl = os.path.join(cr, ctrl_name)
+                            break
+                    file_cache[ckey] = (os.path.relpath(found_ctrl, root).replace('\\', '/'), _read(found_ctrl)) if found_ctrl else ('', '')
+                crel, ctxt = file_cache[ckey]
+                if ctxt:
+                    be_file = crel
+                    am = re.search(r"['\"]([a-zA-Z_]\w*)['\"]\s*\]", route_pat.group(0))
+                    if am:
+                        fm = re.search(r'function\s+' + re.escape(am.group(1)) + r'\s*\(', ctxt)
+                        ctrl_snippet = ctxt[fm.start():fm.start() + 1400] if fm else ctxt[:1600]
+                    else:
+                        ctrl_snippet = ctxt[:1600]
+        target_php = ctrl_snippet or snippet
+        for qm in re.finditer(r"\$request->(?:query|input|get)\s*\(\s*['\"]([A-Za-z_]\w*)['\"]", target_php):
+            _add_unique(query_params, qm.group(1))
+        for rm in re.finditer(r"response\s*\(\s*\)\s*->\s*json\s*\([^)]*,\s*(\d{3})\s*\)", target_php):
+            code_i = int(rm.group(1))
+            _add_unique(success_codes if code_i < 400 else error_codes, code_i)
+        frm = re.search(r'function\s+\w+\s*\([^)]*\b([A-Z]\w*Request)\b', target_php)
+        if frm and frm.group(1) != 'Request':
+            req_body = frm.group(1)
+
+    elif fw == 'go' and snippet:
+        for qm in re.finditer(r'\.(?:Query|DefaultQuery)\s*\(\s*"([A-Za-z_]\w*)"', snippet):
+            _add_unique(query_params, qm.group(1))
+
+    # Deterministic HTTP code defaults when not explicitly annotated in handler
+    if not success_codes:
+        success_codes = [201 if method == 'POST' else (204 if method == 'DELETE' else 200)]
+    if ep.get('auth'):
+        _add_unique(error_codes, 401)
+    if ep.get('permission'):
+        _add_unique(error_codes, 403)
+    if path_params:
+        _add_unique(error_codes, 404)
+    if (req_body or query_params) and fw in ('fastapi', 'laravel', 'nestjs'):
+        _add_unique(error_codes, 422 if fw in ('fastapi', 'laravel') else 400)
+
+    return {
+        'pathParams': path_params,
+        'queryParams': query_params[:12],
+        'requestBody': req_body,
+        'responseSchema': res_schema,
+        'statusCodes': {'success': sorted(success_codes), 'errors': sorted(error_codes)},
+        'backendFile': be_file or '',
+    }
+
+
+def _link_frontend_to_backend(frontend, modules, permissions, root=None, fw=None, schemas=None):
+    """Link discovered Frontend API calls & Pages to Backend endpoints (ep['pages'], permissions.adminPages),
+    enrich calls with full contract metadata (params, body, response, status codes), build pageContracts,
     and flag any broken Frontend calls targeting missing Backend API routes."""
-    if not frontend or not frontend.get('apiCalls') or not modules:
+    if not frontend:
+        return
+    if not frontend.get('apiCalls') or not modules:
+        # Still expose pageContracts for standalone frontends with routes
+        if frontend.get('routes'):
+            frontend['pageContracts'] = [
+                {
+                    'name': rt.get('component', 'Page'),
+                    'path': rt.get('path', '/'),
+                    'framework': rt.get('framework', 'UI'),
+                    'file': rt.get('componentFile') or rt.get('file', ''),
+                    'guards': list(rt.get('guards', [])),
+                    'lazy': bool(rt.get('lazy')),
+                    'status': 'static',
+                    'endpoints': [],
+                }
+                for rt in frontend['routes']
+            ]
         return
 
     # Index backend endpoints by (METHOD, normalized_path) and prefix-stripped fallback
     ep_map = {}
     ep_suffix_map = {}
+    file_cache = {}
     for mod in modules:
         bp = mod.get('basePath', '/')
         for ep in mod.get('endpoints', []):
-            full = (bp + ('' if ep.get('path') == '/' else ep.get('path', ''))).replace('//', '/')
+            full = _join_ep_full(bp, ep.get('path', '/'))
             np_full = _norm_api_path(full)
             m_up = ep.get('method', 'GET').upper()
-            ep_map[(m_up, np_full)] = (ep, full)
+            entry = (mod, ep, full)
+            ep_map[(m_up, np_full)] = entry
             stripped = re.sub(r'^/api(?:/v\d+)?(?=/|$)', '', np_full) or '/'
-            ep_suffix_map.setdefault((m_up, stripped), (ep, full))
+            ep_suffix_map.setdefault((m_up, stripped), entry)
 
     usage_by_full = {}
     broken = []
     seen_broken = set()
-    for call in frontend['apiCalls']:
+    assigned_idxs = set()
+
+    for idx, call in enumerate(frontend['apiCalls']):
         m, np = call['method'], call['normalizedPath']
         hit = ep_map.get((m, np))
         if not hit:
             stripped_np = re.sub(r'^/api(?:/v\d+)?(?=/|$)', '', np) or '/'
             hit = ep_suffix_map.get((m, stripped_np))
+
+        fe_path_params = _extract_path_params(call.get('path', ''))
+        fe_query_params = list(call.get('queryParams') or [])
+        fe_body_fields = list(call.get('bodyFields') or [])
+        fe_res_type = call.get('responseType')
+        resolved_pages = list(call.get('pages') or [])
+        label_pages = resolved_pages if resolved_pages else [call['caller']]
+
         if hit:
-            ep, full = hit
+            mod, ep, full = hit
+            be_contract = _extract_backend_contract(root, fw, mod, ep, full, file_cache) if root else {
+                'pathParams': _extract_path_params(full),
+                'queryParams': [], 'requestBody': None, 'responseSchema': None,
+                'statusCodes': {'success': [201 if m == 'POST' else (204 if m == 'DELETE' else 200)], 'errors': ([401] if ep.get('auth') else [])},
+                'backendFile': (mod.get('files') or [''])[0],
+            }
             pages = ep.setdefault('pages', [])
-            if call['caller'] not in pages:
-                pages.append(call['caller'])
-            usage_by_full.setdefault((m, full), set()).add(call['caller'])
-        elif np.startswith(('/api/', '/v1/', '/v2/')):
-            bkey = (m, np, call['file'])
-            if bkey not in seen_broken:
-                seen_broken.add(bkey)
-                broken.append({'method': m, 'path': call['path'], 'caller': call['caller'], 'file': call['file']})
+            for lp in label_pages:
+                if lp and lp not in pages:
+                    pages.append(lp)
+            for lp in label_pages:
+                if lp:
+                    usage_by_full.setdefault((m, full), set()).add(lp)
+
+            mismatches = []
+            if len(fe_path_params) != len(be_contract['pathParams']) and (fe_path_params or be_contract['pathParams']):
+                mismatches.append(f"Path params differ (FE: {len(fe_path_params)} vs BE: {len(be_contract['pathParams'])})")
+            if fe_query_params and be_contract['queryParams']:
+                extra_fe = [q for q in fe_query_params if q not in be_contract['queryParams']]
+                if extra_fe:
+                    mismatches.append(f"Extra FE query param(s): {', '.join(extra_fe)}")
+
+            call['linkStatus'] = 'mismatch' if mismatches else 'linked'
+            call['backendUrl'] = full
+            call['backendModule'] = mod.get('name', '')
+            call['backendModuleId'] = mod.get('id', '')
+            call['backendFile'] = be_contract['backendFile']
+            call['backendAuth'] = bool(ep.get('auth'))
+            call['backendPermission'] = ep.get('permission')
+            call['pathParams'] = {'fe': fe_path_params, 'be': be_contract['pathParams']}
+            call['queryParamsDetail'] = {'fe': fe_query_params, 'be': be_contract['queryParams']}
+            call['requestBody'] = {'fe': fe_body_fields, 'be': be_contract['requestBody']}
+            call['responseSchema'] = {'fe': fe_res_type, 'be': be_contract['responseSchema']}
+            call['statusCodes'] = be_contract['statusCodes']
+            call['mismatches'] = mismatches
+        else:
+            is_broken = np.startswith(('/api/', '/v1/', '/v2/'))
+            call['linkStatus'] = 'broken' if is_broken else 'unlinked'
+            call['backendUrl'] = None
+            call['pathParams'] = {'fe': fe_path_params, 'be': []}
+            call['queryParamsDetail'] = {'fe': fe_query_params, 'be': []}
+            call['requestBody'] = {'fe': fe_body_fields, 'be': None}
+            call['responseSchema'] = {'fe': fe_res_type, 'be': None}
+            call['statusCodes'] = {'success': [], 'errors': [404] if is_broken else []}
+            call['mismatches'] = ['No matching Backend endpoint found'] if is_broken else []
+            if is_broken:
+                bkey = (m, np, call['file'])
+                if bkey not in seen_broken:
+                    seen_broken.add(bkey)
+                    broken.append({'method': m, 'path': call['path'], 'caller': call['caller'], 'file': call['file']})
 
     frontend['brokenApiCalls'] = broken
+
+    # Build Page-level Contract Cards for sec-frontend
+    page_contracts = []
+    for rt in frontend.get('routes', []):
+        cidxs = rt.pop('callIndices', [])
+        eps = []
+        has_broken = False
+        has_mismatch = False
+        for ci in cidxs:
+            if 0 <= ci < len(frontend['apiCalls']):
+                assigned_idxs.add(ci)
+                c = frontend['apiCalls'][ci]
+                if c.get('linkStatus') == 'broken':
+                    has_broken = True
+                elif c.get('linkStatus') == 'mismatch':
+                    has_mismatch = True
+                eps.append({
+                    'method': c['method'],
+                    'fePath': c['path'],
+                    'backendUrl': c.get('backendUrl'),
+                    'backendModule': c.get('backendModule'),
+                    'backendFile': c.get('backendFile'),
+                    'backendAuth': c.get('backendAuth', False),
+                    'backendPermission': c.get('backendPermission'),
+                    'feFile': c.get('file'),
+                    'symbol': c.get('symbol'),
+                    'linkStatus': c.get('linkStatus', 'unlinked'),
+                    'pathParams': c.get('pathParams', {'fe': [], 'be': []}),
+                    'queryParams': c.get('queryParamsDetail', {'fe': [], 'be': []}),
+                    'requestBody': c.get('requestBody', {'fe': [], 'be': None}),
+                    'responseSchema': c.get('responseSchema', {'fe': None, 'be': None}),
+                    'statusCodes': c.get('statusCodes', {'success': [], 'errors': []}),
+                    'mismatches': c.get('mismatches', []),
+                })
+        status = 'broken' if has_broken else ('mismatch' if has_mismatch else ('linked' if eps else 'static'))
+        page_contracts.append({
+            'name': rt.get('component', 'Page'),
+            'path': rt.get('path', '/'),
+            'framework': rt.get('framework', 'UI'),
+            'file': rt.get('componentFile') or rt.get('file', ''),
+            'guards': list(rt.get('guards', [])),
+            'lazy': bool(rt.get('lazy')),
+            'status': status,
+            'endpoints': eps,
+        })
+
+    # Collect unassigned / shared service calls so zero API calls are hidden
+    unassigned = []
+    for idx, c in enumerate(frontend['apiCalls']):
+        if idx not in assigned_idxs:
+            unassigned.append({
+                'method': c['method'],
+                'fePath': c['path'],
+                'caller': c.get('caller', ''),
+                'backendUrl': c.get('backendUrl'),
+                'backendModule': c.get('backendModule'),
+                'backendFile': c.get('backendFile'),
+                'backendAuth': c.get('backendAuth', False),
+                'backendPermission': c.get('backendPermission'),
+                'feFile': c.get('file'),
+                'symbol': c.get('symbol'),
+                'linkStatus': c.get('linkStatus', 'unlinked'),
+                'pathParams': c.get('pathParams', {'fe': [], 'be': []}),
+                'queryParams': c.get('queryParamsDetail', {'fe': [], 'be': []}),
+                'requestBody': c.get('requestBody', {'fe': [], 'be': None}),
+                'responseSchema': c.get('responseSchema', {'fe': None, 'be': None}),
+                'statusCodes': c.get('statusCodes', {'success': [], 'errors': []}),
+                'mismatches': c.get('mismatches', []),
+            })
+
+    frontend['pageContracts'] = page_contracts
+    frontend['unassignedCalls'] = unassigned
 
     # Enrich permission adminPages when frontend pages call those endpoints
     for det in (permissions or {}).get('details', []):
@@ -4547,7 +5116,7 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
     schemas = _scan_schemas(root, fw)
     realtime_rpc = _scan_realtime_and_rpc(root)
     frontend = _scan_frontend(root)
-    _link_frontend_to_backend(frontend, modules, permissions)
+    _link_frontend_to_backend(frontend, modules, permissions, root=root, fw=fw, schemas=schemas)
 
     scaffold = {
         "meta": {
@@ -6471,6 +7040,55 @@ def generate_html(data, target_dir=None):
             opacity: 0.9 !important;
             transform: translateY(-1px) !important;
         }}
+        /* ---- Frontend <-> Backend Contract Hub (v2.3.0) ---- */
+        .fe-kpi-row {{ display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px; margin-bottom:16px; }}
+        .fe-kpi {{ background:var(--bg2); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }}
+        .fe-kpi-val {{ font-size:22px; font-weight:700; color:var(--text); line-height:1.1; }}
+        .fe-kpi-lbl {{ font-size:11px; color:var(--muted); margin-top:4px; text-transform:uppercase; letter-spacing:0.4px; }}
+        .fe-toolbar {{ display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:16px; }}
+        .fe-search {{ flex:1; min-width:240px; padding:9px 14px; border-radius:8px; border:1px solid var(--border); background:var(--bg2); color:var(--text); font-size:13px; }}
+        .fe-search:focus {{ outline:none; border-color:var(--accent); }}
+        .fe-pills {{ display:flex; flex-wrap:wrap; gap:6px; }}
+        .fe-pill {{ background:var(--bg2); border:1px solid var(--border); color:var(--muted); font-size:12px; padding:6px 12px; border-radius:999px; cursor:pointer; transition:all 0.15s; }}
+        .fe-pill:hover {{ color:var(--text); border-color:var(--accent); }}
+        .fe-pill.active {{ background:rgba(88,166,255,0.16); color:var(--accent); border-color:var(--accent); font-weight:600; }}
+        .fe-grid {{ display:grid; grid-template-columns:repeat(auto-fill, minmax(460px, 1fr)); gap:16px; }}
+        @media (max-width: 600px) {{ .fe-grid {{ grid-template-columns:1fr; }} }}
+        .fe-card {{ background:var(--bg2); border:1px solid var(--border); border-radius:12px; overflow:hidden; display:flex; flex-direction:column; transition:border-color 0.15s; }}
+        .fe-card:hover {{ border-color:rgba(88,166,255,0.5); }}
+        .fe-card.status-broken {{ border-color:rgba(248,81,73,0.65); }}
+        .fe-card.status-mismatch {{ border-color:rgba(210,153,34,0.65); }}
+        .fe-card-head {{ padding:14px 16px; background:var(--bg3); border-bottom:1px solid var(--border); display:flex; flex-direction:column; gap:6px; }}
+        .fe-card-title-row {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
+        .fe-page-title {{ font-size:15px; font-weight:700; color:var(--text); }}
+        .fe-route-line {{ font-family:var(--font-code); font-size:12px; color:var(--accent); display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
+        .fe-card-body {{ padding:12px 14px; display:flex; flex-direction:column; gap:10px; }}
+        .fe-call-row {{ background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:10px 12px; display:flex; flex-direction:column; gap:6px; }}
+        .fe-call-row.row-broken {{ border-left:3px solid var(--red); }}
+        .fe-call-row.row-mismatch {{ border-left:3px solid var(--yellow); }}
+        .fe-call-row.row-linked {{ border-left:3px solid var(--green); }}
+        .fe-flow {{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-family:var(--font-code); font-size:12px; }}
+        .fe-arrow {{ color:var(--muted); font-weight:700; }}
+        .fe-url {{ color:var(--text); word-break:break-all; }}
+        .fe-be-url {{ color:var(--green); font-weight:600; word-break:break-all; }}
+        .fe-be-missing {{ color:var(--red); font-weight:600; }}
+        .fe-jump-btn {{ margin-left:auto; background:transparent; border:1px solid var(--border); color:var(--accent); font-size:11px; padding:2px 8px; border-radius:5px; cursor:pointer; white-space:nowrap; }}
+        .fe-jump-btn:hover {{ background:rgba(88,166,255,0.12); border-color:var(--accent); }}
+        .fe-meta-grid {{ display:flex; flex-wrap:wrap; gap:6px 14px; font-size:11.5px; color:var(--muted); align-items:center; }}
+        .fe-meta-item strong {{ color:var(--text); font-weight:600; margin-right:4px; }}
+        .fe-code-pill {{ display:inline-block; font-family:var(--font-code); font-size:10.5px; font-weight:700; padding:1px 6px; border-radius:4px; margin-right:3px; }}
+        .fe-code-ok {{ background:rgba(63,185,80,0.16); color:var(--green); border:1px solid rgba(63,185,80,0.35); }}
+        .fe-code-err {{ background:rgba(248,81,73,0.14); color:var(--red); border:1px solid rgba(248,81,73,0.35); }}
+        .fe-status-badge {{ font-size:10.5px; font-weight:700; padding:2px 8px; border-radius:999px; text-transform:uppercase; letter-spacing:0.3px; margin-left:auto; }}
+        .fe-sb-linked {{ background:rgba(63,185,80,0.16); color:var(--green); }}
+        .fe-sb-mismatch {{ background:rgba(210,153,34,0.18); color:var(--yellow); }}
+        .fe-sb-broken {{ background:rgba(248,81,73,0.18); color:var(--red); }}
+        .fe-sb-static {{ background:rgba(139,148,158,0.16); color:var(--muted); }}
+        .fe-files {{ font-size:10.5px; color:var(--muted); font-family:var(--font-code); word-break:break-all; }}
+        .fe-toggle-btn {{ background:transparent; border:1px dashed var(--border); color:var(--muted); padding:6px 10px; border-radius:6px; font-size:12px; cursor:pointer; width:100%; }}
+        .fe-toggle-btn:hover {{ color:var(--text); border-color:var(--accent); }}
+        .fe-mismatch-note {{ font-size:11px; color:var(--yellow); }}
+        .ep-flash {{ outline:2px solid var(--accent); box-shadow:0 0 0 4px rgba(88,166,255,0.28); transition:box-shadow 0.4s ease; border-radius:6px; }}
     </style>
 </head>
 <body>
@@ -7341,18 +7959,26 @@ flowchart TD
         fw_tags = "".join([f'<span class="tag tb">{html.escape(x)}</span>' for x in frontend_data.get('frameworks', [])])
         st_tags = "".join([f'<span class="tag tp">{html.escape(x)}</span>' for x in frontend_data.get('stateManagement', [])])
         ui_tags = "".join([f'<span class="tag tg">{html.escape(x)}</span>' for x in frontend_data.get('uiLibraries', [])])
-        fe_rows = ""
-        for rt in fe_routes:
-            g_str = "".join([f'<span class="tag tp">🔒 {html.escape(g)}</span>' for g in rt.get('guards', [])])
-            lazy_str = '<span class="tag">lazy</span>' if rt.get('lazy') else ''
-            fe_rows += f"""
-            <div class="endpoint">
-                <span class="method GET">{html.escape(rt.get('framework', 'UI'))}</span>
-                <div style="flex:1">
-                    <div class="ep-path">{html.escape(rt.get('path', '/'))} {g_str} {lazy_str}</div>
-                    <div class="ep-desc">{html.escape(rt.get('component', ''))} · <code>{html.escape(rt.get('file', ''))}</code></div>
-                </div>
-            </div>"""
+        fe_page_contracts = frontend_data.get('pageContracts') or [
+            {
+                'name': rt.get('component', 'Page'),
+                'path': rt.get('path', '/'),
+                'framework': rt.get('framework', 'UI'),
+                'file': rt.get('file', ''),
+                'guards': list(rt.get('guards', [])),
+                'lazy': bool(rt.get('lazy')),
+                'status': 'static',
+                'endpoints': [],
+            }
+            for rt in fe_routes
+        ]
+        fe_unassigned = frontend_data.get('unassignedCalls') or []
+        fe_linked_count = sum(1 for c in fe_calls if c.get('linkStatus') in ('linked', 'mismatch'))
+        fe_mismatch_count = sum(1 for c in fe_calls if c.get('linkStatus') == 'mismatch')
+        fe_hub_json = json.dumps({
+            'pages': fe_page_contracts,
+            'unassigned': fe_unassigned,
+        }, ensure_ascii=False).replace('</', '<\\/')
         broken_html = ""
         for bc in fe_broken:
             broken_html += f"""
@@ -7364,18 +7990,43 @@ flowchart TD
                 </div>
             </div>"""
         html_content += f"""
-    <!-- FRONTEND & UI MAP -->
+    <!-- FRONTEND & BACKEND CONTRACT HUB -->
     <div class="section" id="sec-frontend">
-        <div class="sec-title">🖥️ Frontend & UI Architecture</div>
+        <div class="sec-title">🖥️ Frontend ↔ Backend Contract Hub</div>
         <div class="card" style="margin-bottom:16px;">
             <div class="card-title" style="margin-bottom:10px;">Frontend Stack</div>
             <div>{fw_tags} {st_tags} {ui_tags}</div>
         </div>
-        {f'<div class="card" style="margin-bottom:16px; border-color:var(--red);"><div class="card-title" style="color:var(--red); margin-bottom:10px;">⚠️ Broken Frontend → Backend API Calls ({len(fe_broken)})</div>{broken_html}</div>' if broken_html else ''}
-        <div class="card">
-            <div class="card-title" style="margin-bottom:10px;">UI Routes & Guards ({len(fe_routes)})</div>
-            {fe_rows or '<p class="card-desc">No explicit frontend routes detected.</p>'}
+        <div class="fe-kpi-row">
+            <div class="fe-kpi"><div class="fe-kpi-val">{len(fe_page_contracts)}</div><div class="fe-kpi-lbl">UI Pages / Routes</div></div>
+            <div class="fe-kpi"><div class="fe-kpi-val" style="color:var(--green);">{fe_linked_count}</div><div class="fe-kpi-lbl">Linked API Calls</div></div>
+            <div class="fe-kpi"><div class="fe-kpi-val" style="color:var(--yellow);">{fe_mismatch_count}</div><div class="fe-kpi-lbl">Param Mismatches</div></div>
+            <div class="fe-kpi"><div class="fe-kpi-val" style="color:var(--red);">{len(fe_broken)}</div><div class="fe-kpi-lbl">Broken API Calls</div></div>
+            <div class="fe-kpi"><div class="fe-kpi-val">{len(fe_unassigned)}</div><div class="fe-kpi-lbl">Shared / Unassigned</div></div>
         </div>
+        {f'<div class="card" style="margin-bottom:16px; border-color:var(--red);"><div class="card-title" style="color:var(--red); margin-bottom:10px;">⚠️ Broken Frontend → Backend API Calls ({len(fe_broken)})</div>{broken_html}</div>' if broken_html else ''}
+        <div class="fe-toolbar">
+            <input type="text" id="feSearch" class="fe-search" placeholder="Search page name, frontend route, backend URL, param, or schema..." oninput="feApplyFilter()">
+            <div class="fe-pills">
+                <button class="fe-pill active" data-fe-filter="all" onclick="feSetFilter('all', this)">All ({len(fe_page_contracts)})</button>
+                <button class="fe-pill" data-fe-filter="has_api" onclick="feSetFilter('has_api', this)">Has APIs</button>
+                <button class="fe-pill" data-fe-filter="linked" onclick="feSetFilter('linked', this)">Synced</button>
+                <button class="fe-pill" data-fe-filter="issues" onclick="feSetFilter('issues', this)">Mismatch / Broken</button>
+                <button class="fe-pill" data-fe-filter="protected" onclick="feSetFilter('protected', this)">Protected Only</button>
+            </div>
+        </div>
+        <div id="feCount" style="font-size:12px; color:var(--muted); margin-bottom:12px;"></div>
+        <div id="feCardsGrid" class="fe-grid"></div>
+        <div id="feSharedWrap" style="margin-top:20px; display:none;">
+            <div class="card">
+                <div style="display:flex; align-items:center; gap:10px; cursor:pointer;" onclick="var b=document.getElementById('feSharedBody'); b.style.display=b.style.display==='none'?'flex':'none';">
+                    <div class="card-title">🔗 Shared / Background Service API Calls (<span id="feSharedCount">0</span>)</div>
+                    <span style="font-size:11px; color:var(--muted); margin-left:auto;">click to toggle</span>
+                </div>
+                <div id="feSharedBody" style="display:none; flex-direction:column; gap:8px; margin-top:12px;"></div>
+            </div>
+        </div>
+        <script type="application/json" id="feContractData">{fe_hub_json}</script>
     </div>
 """
 
@@ -7623,6 +8274,173 @@ flowchart TD
         }}
     }}
 
+    // ---- Frontend <-> Backend Contract Hub ----
+    var feHubData = null, feFilter = 'all', feRendered = false;
+    function feLoad() {{
+        if (feHubData) return;
+        var el = document.getElementById('feContractData');
+        try {{ feHubData = el ? JSON.parse(el.textContent) : {{ pages: [], unassigned: [] }}; }}
+        catch (e) {{ console.error('FE contract JSON error', e); feHubData = {{ pages: [], unassigned: [] }}; }}
+    }}
+    function feSetFilter(mode, btn) {{
+        feFilter = mode;
+        document.querySelectorAll('.fe-pill').forEach(function(p) {{ p.classList.remove('active'); }});
+        if (btn) btn.classList.add('active');
+        feApplyFilter();
+    }}
+    function feJumpToEndpoint(method, bePath) {{
+        var norm = function(s) {{ return String(s || '').replace(/\\/+/g, '/').replace(/\\/+$/, '') || '/'; }};
+        var targetM = String(method || 'GET').toUpperCase();
+        var targetP = norm(bePath);
+        var modBtn = document.querySelector('.nav-btn[onclick*="showTab(\'modules\'"]');
+        showTab('modules', modBtn);
+        setTimeout(function() {{
+            var eps = document.querySelectorAll('#sec-modules .clickable-ep');
+            for (var i = 0; i < eps.length; i++) {{
+                var el = eps[i];
+                if ((el.getAttribute('data-method') || '').toUpperCase() === targetM && norm(el.getAttribute('data-path')) === targetP) {{
+                    el.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+                    el.classList.add('ep-flash');
+                    setTimeout((function(node) {{ return function() {{ node.classList.remove('ep-flash'); }}; }})(el), 2200);
+                    return;
+                }}
+            }}
+        }}, 80);
+    }}
+    function feFormatCodes(sc) {{
+        sc = sc || {{}};
+        var ok = (sc.success || []).map(function(c) {{ return '<span class="fe-code-pill fe-code-ok">' + escHtml(c) + '</span>'; }}).join('');
+        var err = (sc.errors || []).map(function(c) {{ return '<span class="fe-code-pill fe-code-err">' + escHtml(c) + '</span>'; }}).join('');
+        return (ok ? '<span class="fe-meta-item"><strong>2xx:</strong>' + ok + '</span>' : '') +
+               (err ? '<span class="fe-meta-item"><strong>Err:</strong>' + err + '</span>' : '');
+    }}
+    function feCallRowHtml(ep, feRoutePath) {{
+        var st = ep.linkStatus || 'unlinked';
+        var rowCls = st === 'broken' ? 'row-broken' : (st === 'mismatch' ? 'row-mismatch' : (st === 'linked' ? 'row-linked' : ''));
+        var m = (ep.method || 'GET').toUpperCase();
+        var beUrl = ep.backendUrl;
+        var ppFe = (ep.pathParams && ep.pathParams.fe) || [];
+        var ppBe = (ep.pathParams && ep.pathParams.be) || [];
+        var ppAll = ppBe.length ? ppBe : ppFe;
+        var qpFe = (ep.queryParams && ep.queryParams.fe) || [];
+        var qpBe = (ep.queryParams && ep.queryParams.be) || [];
+        var bodyFe = (ep.requestBody && ep.requestBody.fe) || [];
+        var bodyBe = (ep.requestBody && ep.requestBody.be) || '';
+        var resFe = (ep.responseSchema && ep.responseSchema.fe) || '';
+        var resBe = (ep.responseSchema && ep.responseSchema.be) || '';
+        var metaParts = [];
+        if (ppAll.length) metaParts.push('<span class="fe-meta-item"><strong>Path:</strong><code>' + escHtml(ppAll.join(', ')) + '</code></span>');
+        if (qpFe.length || qpBe.length) {{
+            var qTxt = (qpFe.length ? 'FE:' + qpFe.join(',') : '') + (qpFe.length && qpBe.length ? ' | ' : '') + (qpBe.length ? 'BE:' + qpBe.join(',') : '');
+            metaParts.push('<span class="fe-meta-item"><strong>Query:</strong><code>' + escHtml(qTxt) + '</code></span>');
+        }}
+        if (bodyFe.length || bodyBe) {{
+            var bTxt = (bodyFe.length ? 'FE:{' + bodyFe.join(',') + '}' : '') + (bodyFe.length && bodyBe ? ' | ' : '') + (bodyBe ? 'BE:' + bodyBe : '');
+            metaParts.push('<span class="fe-meta-item"><strong>Body:</strong><code>' + escHtml(bTxt) + '</code></span>');
+        }}
+        if (resFe || resBe) {{
+            metaParts.push('<span class="fe-meta-item"><strong>Res:</strong><code>' + escHtml(resBe || resFe) + '</code></span>');
+        }}
+        var codes = feFormatCodes(ep.statusCodes);
+        if (codes) metaParts.push(codes);
+        var mismatchHtml = (ep.mismatches && ep.mismatches.length)
+            ? '<div class="fe-mismatch-note">⚠ ' + escHtml(ep.mismatches.join(' · ')) + '</div>' : '';
+        var jumpBtn = beUrl
+            ? '<button class="fe-jump-btn" onclick="feJumpToEndpoint(\'' + escHtml(m) + '\', \'' + escHtml(beUrl) + '\')">↗ Module</button>' : '';
+        var feSide = feRoutePath ? escHtml(feRoutePath) + ' → ' + escHtml(ep.fePath || '') : escHtml(ep.fePath || '');
+        var beSide = beUrl
+            ? '<span class="fe-be-url">' + escHtml(beUrl) + '</span>'
+            : '<span class="fe-be-missing">' + (st === 'broken' ? 'MISSING IN BACKEND' : 'unmatched') + '</span>';
+        return '<div class="fe-call-row ' + rowCls + '">' +
+            '<div class="fe-flow">' +
+                '<span class="fe-url">' + feSide + '</span>' +
+                '<span class="fe-arrow">⟶</span>' +
+                '<span class="method ' + m + '" style="font-size:10px; padding:1px 6px;">' + m + '</span>' +
+                beSide + jumpBtn +
+            '</div>' +
+            (metaParts.length ? '<div class="fe-meta-grid">' + metaParts.join('') + '</div>' : '') +
+            mismatchHtml +
+            '<div class="fe-files">' +
+                (ep.feFile ? 'FE: ' + escHtml(ep.feFile) : '') +
+                (ep.symbol ? ' (' + escHtml(ep.symbol) + ')' : '') +
+                (ep.backendFile ? ' &nbsp;·&nbsp; BE: ' + escHtml(ep.backendFile) : '') +
+            '</div>' +
+        '</div>';
+    }}
+    function fePageCardHtml(pg, idx) {{
+        var st = pg.status || 'static';
+        var stLabel = st === 'broken' ? 'Broken' : (st === 'mismatch' ? 'Mismatch' : (st === 'linked' ? 'Synced' : 'Static UI'));
+        var sbCls = st === 'broken' ? 'fe-sb-broken' : (st === 'mismatch' ? 'fe-sb-mismatch' : (st === 'linked' ? 'fe-sb-linked' : 'fe-sb-static'));
+        var guards = (pg.guards || []).map(function(g) {{ return '<span class="tag tp">🔒 ' + escHtml(g) + '</span>'; }}).join('');
+        var lazy = pg.lazy ? '<span class="tag">lazy</span>' : '';
+        var eps = pg.endpoints || [];
+        var CAP = 6;
+        var headRows = eps.slice(0, CAP).map(function(ep) {{ return feCallRowHtml(ep, ''); }}).join('');
+        var extraRows = eps.length > CAP
+            ? '<div id="feExtra_' + idx + '" style="display:none; flex-direction:column; gap:10px;">' + eps.slice(CAP).map(function(ep) {{ return feCallRowHtml(ep, ''); }}).join('') + '</div>' +
+              '<button class="fe-toggle-btn" onclick="var e=document.getElementById(\'feExtra_' + idx + '\'); var open=e.style.display===\'flex\'; e.style.display=open?\'none\':\'flex\'; this.textContent=open?\'Show ' + (eps.length - CAP) + ' more API calls\':\'Collapse extra API calls\';">Show ' + (eps.length - CAP) + ' more API calls</button>'
+            : '';
+        var body = eps.length ? (headRows + extraRows) : '<p class="card-desc" style="margin:0;">No direct Backend API calls linked to this page.</p>';
+        return '<div class="fe-card status-' + st + '">' +
+            '<div class="fe-card-head">' +
+                '<div class="fe-card-title-row">' +
+                    '<span class="fe-page-title">' + escHtml(pg.name || 'Page') + '</span>' +
+                    '<span class="tag tb">' + escHtml(pg.framework || 'UI') + '</span>' +
+                    guards + lazy +
+                    '<span class="fe-status-badge ' + sbCls + '">' + stLabel + '</span>' +
+                '</div>' +
+                '<div class="fe-route-line"><span>Route: <strong>' + escHtml(pg.path || '/') + '</strong></span><span style="color:var(--muted);">· ' + eps.length + ' API(s)</span></div>' +
+                (pg.file ? '<div class="fe-files">' + escHtml(pg.file) + '</div>' : '') +
+            '</div>' +
+            '<div class="fe-card-body">' + body + '</div>' +
+        '</div>';
+    }}
+    function feApplyFilter() {{
+        feLoad();
+        var grid = document.getElementById('feCardsGrid');
+        if (!grid) return;
+        var q = ((document.getElementById('feSearch') || {{}}).value || '').toLowerCase();
+        var pages = (feHubData.pages || []).filter(function(pg) {{
+            if (feFilter === 'has_api' && !(pg.endpoints && pg.endpoints.length)) return false;
+            if (feFilter === 'linked' && pg.status !== 'linked') return false;
+            if (feFilter === 'issues' && pg.status !== 'broken' && pg.status !== 'mismatch') return false;
+            if (feFilter === 'protected' && !(pg.guards && pg.guards.length)) return false;
+            if (!q) return true;
+            var hay = [pg.name, pg.path, pg.file, (pg.guards || []).join(' ')].concat(
+                (pg.endpoints || []).map(function(e) {{
+                    return [e.method, e.fePath, e.backendUrl, e.backendFile, e.feFile, (e.pathParams && e.pathParams.be || []).join(' '), (e.queryParams && e.queryParams.be || []).join(' '), e.requestBody && e.requestBody.be, e.responseSchema && e.responseSchema.be].join(' ');
+                }})
+            ).join(' ').toLowerCase();
+            return hay.indexOf(q) !== -1;
+        }});
+        grid.innerHTML = pages.length
+            ? pages.map(function(pg, i) {{ return fePageCardHtml(pg, i); }}).join('')
+            : '<div class="card" style="grid-column:1/-1;"><p class="card-desc" style="margin:0;">No matching frontend pages for the current filter.</p></div>';
+        var cnt = document.getElementById('feCount');
+        if (cnt) cnt.textContent = 'Showing ' + pages.length + ' of ' + (feHubData.pages || []).length + ' page card(s)';
+
+        var unWrap = document.getElementById('feSharedWrap');
+        var unBody = document.getElementById('feSharedBody');
+        var unCnt = document.getElementById('feSharedCount');
+        var unList = (feHubData.unassigned || []).filter(function(e) {{
+            if (!q) return true;
+            return [e.method, e.caller, e.fePath, e.backendUrl, e.feFile, e.backendFile].join(' ').toLowerCase().indexOf(q) !== -1;
+        }});
+        if (unWrap && unBody && unCnt) {{
+            if (unList.length) {{
+                unWrap.style.display = '';
+                unCnt.textContent = unList.length;
+                unBody.innerHTML = unList.map(function(e) {{ return feCallRowHtml(e, e.caller || 'Shared'); }}).join('');
+            }} else {{
+                unWrap.style.display = 'none';
+            }}
+        }}
+        feRendered = true;
+    }}
+    function renderFrontendHub() {{
+        if (!feRendered) feApplyFilter();
+    }}
+
     function showTab(id, btn) {{
         document.querySelectorAll('.section').forEach(function(s) {{ s.classList.remove('active'); }});
         document.querySelectorAll('.nav-btn').forEach(function(b) {{ b.classList.remove('active'); }});
@@ -7637,6 +8455,8 @@ flowchart TD
             setTimeout(renderSwaggerUI, 50);
         }} else if (id === 'sql') {{
             setTimeout(function() {{ renderSqlCatalog(false); }}, 10);
+        }} else if (id === 'frontend') {{
+            setTimeout(renderFrontendHub, 10);
         }}
     }}
 
@@ -7652,6 +8472,7 @@ flowchart TD
         if (typeof renderDockerDiagram === 'function') renderDockerDiagram();
         if (typeof renderSwaggerUI === 'function') renderSwaggerUI();
         if (typeof renderSqlCatalog === 'function') renderSqlCatalog(true);
+        if (typeof renderFrontendHub === 'function') renderFrontendHub();
 
         setTimeout(function() {{
             window.print();
