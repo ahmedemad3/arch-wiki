@@ -2,7 +2,7 @@
 
 > **Framework-agnostic architecture documentation skill** — Automatically sync your API modules, endpoints, Docker topology, SQL queries, permissions, and Swagger spec into a beautiful interactive HTML dashboard.
 
-[![Version](https://img.shields.io/badge/version-2.1.0-blue.svg)](https://github.com/ahmedemad3/arch-wiki/releases)
+[![Version](https://img.shields.io/badge/version-2.2.0-blue.svg)](https://github.com/ahmedemad3/arch-wiki/releases)
 [![Works with Antigravity](https://img.shields.io/badge/Antigravity-✓-blue)](#setup-in-antigravity)
 [![Works with Claude Code](https://img.shields.io/badge/Claude_Code-✓-orange)](#setup-in-claude-code--cursor)
 [![Works with Cursor](https://img.shields.io/badge/Cursor-✓-purple)](#setup-in-claude-code--cursor)
@@ -65,15 +65,15 @@ Beyond serving as an interactive dashboard, `architecture.json` acts as a **mach
 | **PHP** | **Laravel** | `composer.json` detection, `routes/api.php` & `routes/web.php`, `Route::prefix()->middleware()->group()`, `Route::apiResource()`, `auth:sanctum` & `can:`/`role:` permissions |
 | **Ruby** | **Ruby on Rails** | `Gemfile` detection, `config/routes.rb`, nested `namespace`/`scope`, `resources` (including `only:`), and explicit HTTP verbs |
 | **Rust** | **Axum / Actix-web** | `Cargo.toml` detection, Axum `.route(..., get().post())` chains & Actix-web `#[get]`/`#[post]` attributes + `web::scope(...)` |
+| **Frontend (Full-Stack & Standalone)** | **Angular**, **React / Next.js**, **Vue / Nuxt** | UI routes & auth guards (`*.routes.ts`, Next.js `app/**/page.tsx`, React Router, Vue Router, Nuxt `pages/`), State (`NgRx`, `Zustand`, `Redux`, `Pinia`, `TanStack Query`), UI Kits (`Tailwind`, `Angular Material`, `PrimeNG`, `MUI`, `shadcn/ui`, `Vuetify`), **Screen-to-API Auto-Linking**, & **Broken API Call Detection** in `--check` |
 
-> **Built-in Production Capabilities (v2.1):**
-> - **Non-Destructive Smart `--sync` Merge:** Re-scans your codebase and merges new/removed endpoints, Docker services, and queries while **preserving AI/human enrichments** (custom descriptions, `adminPages`, linked SQL endpoints, and custom schemas). Use `--init` / `--rescan` for a full clean rebuild.
-> - **Real Data Schema Extraction (`swaggerSchemas.schemas`):** Automatically extracts request/response models from **OpenAPI/Swagger YAML & JSON** (`openapi.yaml`, `doc/API.yaml`, `swagger.json`), **Prisma** (`schema.prisma`), **Pydantic `BaseModel`**, and **TypeScript DTOs** (`*.dto.ts`, `*.schema.ts`).
-> - **Realtime & RPC Protocol Discovery (`realtimeAndRpc`):** Extracts **WebSockets** (FastAPI `@*.websocket`, NestJS `@SubscribeMessage`, Socket.IO), **GraphQL** (`*.graphql`/`*.gql` SDL + `@Query`/`@Mutation`/`@Subscription`), and **gRPC** (`*.proto` `service { rpc ... }`).
-> - **Real SQL & ORM Extraction:** Extracts actual queries from Java (`@Query`, JPQL, Native SQL, CTEs), Node.js (**Prisma**, **Mongoose**, **TypeORM**, raw `pool.query`), and Python (**SQLAlchemy**, **Django ORM**, raw `execute`) — with graceful fallback to placeholders when none are present.
-> - **Multi-Language Async Messaging Topology:** Detects listeners and producers across Java (**Kafka**, **RabbitMQ**, **JMS**, **SQS**), Node.js (**BullMQ**, **KafkaJS**, **amqplib**), and Python (**Celery**, **FastStream**).
-> - **Framework-Native OpenAPI & Port Defaults & CI Drift Gate (`--check`):** Configures per-framework ports/OpenAPI paths and provides a strictly read-only `--check` flag (`exit 1` on drift) for GitHub Actions PR gates.
-> - **Multi-Harness Installer (`bin/install.js`) & Cross-Platform CI:** Installs cleanly into Antigravity (`~/.gemini/config/skills` + legacy), Claude Code, Cursor, Codex, and OpenCode; verified by **107 automated `pytest` tests** across Linux & Windows (Python 3.11 & 3.12).
+> **Built-in Production Capabilities (v2.2):**
+> - **Full-Stack Frontend & Screen-to-API Auto-Linking:** Scans **Angular**, **React / Next.js**, and **Vue / Nuxt** apps (standalone or inside a monorepo), maps UI screens directly to the Backend API endpoints they call (`ep.pages` & `permissions.adminPages`), and catches **Broken Frontend → Backend API Calls** during `--check`.
+> - **Non-Destructive Smart `--sync` Merge:** Re-scans your codebase and merges new/removed endpoints, Docker services, schemas, and queries while **preserving AI/human enrichments** (custom descriptions, `adminPages`, linked SQL endpoints, and custom schemas). Use `--init` / `--rescan` for a full clean rebuild.
+> - **Real Data Schema Extraction (`swaggerSchemas.schemas` → Live Swagger UI):** Automatically extracts request/response models + typed `properties` from **OpenAPI/Swagger YAML & JSON** (`openapi.yaml`, `doc/API.yaml`, `swagger.json`), **Prisma** (`schema.prisma`), **Pydantic `BaseModel`**, and **TypeScript DTOs** (`*.dto.ts`, `*.schema.ts`).
+> - **Realtime & RPC Protocol Discovery (`realtimeAndRpc` + UI Tab):** Extracts and visualizes **WebSockets** (FastAPI `@*.websocket`, NestJS `@SubscribeMessage`, Socket.IO), **GraphQL** (`*.graphql`/`*.gql` SDL + `@Query`/`@Mutation`/`@Subscription`), and **gRPC** (`*.proto` `service { rpc ... }`).
+> - **Real SQL & ORM Extraction & Multi-Language Async Messaging:** Extracts Java (`@Query`/JPQL/Native/CTE), Node.js (**Prisma**, **Mongoose**, **TypeORM**, raw `pool.query`), Python (**SQLAlchemy**, **Django ORM**), plus Kafka, RabbitMQ, JMS, SQS, BullMQ, KafkaJS, Celery, and FastStream.
+> - **CI Drift Gate (`--check`), Multi-Harness Installer & Cross-Platform CI:** Read-only `--check` (`exit 1` on endpoint/infra/permission/broken-frontend-call drift); installs cleanly into Antigravity (`~/.gemini/config/skills` + legacy), Claude Code, Cursor, Codex, and OpenCode; verified by **111 automated `pytest` tests** across Linux & Windows (Python 3.11 & 3.12).
 
 ---
 
@@ -342,6 +342,7 @@ Includes a 1-click **📋 Copy to Clipboard** button directly on every endpoint 
 | `sqlQueries` | Real SQL/ORM query catalog (Java JPQL/Native/CTE, Prisma, Mongoose, TypeORM, SQLAlchemy, Django ORM) |
 | `messaging` | Async event topology: listeners & producers (Kafka, RabbitMQ, JMS, SQS, BullMQ, KafkaJS, Celery, FastStream) |
 | `realtimeAndRpc` | Non-REST protocols: WebSockets (FastAPI/NestJS/Socket.IO), GraphQL (SDL/decorators), and gRPC (`.proto`) |
+| `frontend` | Frontend apps (`Angular`, `React/Next.js`, `Vue/Nuxt`): UI routes & guards, state/UI stack, API calls, and broken Backend API calls |
 
 ---
 
@@ -376,6 +377,8 @@ The generated `architecture.html` includes **13 interactive sections** (plus 1-c
 | 🏗️ **System Architecture** | Mermaid component diagram with pan/zoom toolbar & hand cursor |
 | 🐋 **Docker Topology** | Multi-file Mermaid container dependency graph (solid `depends_on` + env-inferred edges + dashed optional profiles) |
 | 📨 **Async Messaging** | Event-driven topology showing listeners & producers (Kafka, RabbitMQ, JMS, SQS, BullMQ, KafkaJS, Celery, FastStream) |
+| 🖥️ **Frontend & UI** | Full-Stack UI routes, auth guards (`canActivate`/`requiresAuth`), state/UI stack, Screen-to-API links, & broken API call alerts *(auto-shown when frontend detected)* |
+| ⚡ **Realtime & RPC** | WebSocket events/paths, GraphQL queries/mutations, & gRPC service RPCs *(auto-shown when detected)* |
 | ⚡ **Swagger & OpenAPI** | Live Swagger UI (Dark Theme), API catalog with cURL snippets, OpenAPI 3.0/3.1 JSON spec, & extracted DTO/Prisma/Pydantic schemas |
 | 🔐 **Permissions & Scopes** | RBAC catalog, SpEL object-level security indicators, system scope fallbacks (`authenticated`/`public`), & scope-to-endpoint mapping |
 | 🗃️ **SQL & ORM Queries** | Real extracted SQL/JPQL/ORM query catalog (Java, Prisma, Mongoose, TypeORM, SQLAlchemy, Django ORM) with syntax highlighting |

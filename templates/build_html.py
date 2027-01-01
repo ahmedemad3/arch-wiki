@@ -309,6 +309,23 @@ def _detect_fw(root):
             if any(k in txt for k in ('axum', 'actix-web', 'actix_web', 'rocket')):
                 return 'rust'
 
+    # Standalone Frontend-only fallback (when no backend framework was detected)
+    for sub in ['', 'frontend', 'web', 'client', 'app']:
+        pkg = os.path.join(root, sub, 'package.json') if sub else os.path.join(root, 'package.json')
+        if os.path.isfile(pkg):
+            try:
+                d = json.load(open(pkg, encoding='utf-8'))
+                deps = {}
+                deps.update(d.get('dependencies', {}))
+                deps.update(d.get('devDependencies', {}))
+                if '@angular/core' in deps: return 'angular'
+                if 'next' in deps: return 'nextjs'
+                if 'nuxt' in deps: return 'nuxt'
+                if 'react' in deps: return 'react'
+                if 'vue' in deps: return 'vue'
+            except Exception:
+                pass
+
     return 'unknown'
 
 try:
@@ -3001,6 +3018,239 @@ def _scan_realtime_and_rpc(root):
 
     return {'websockets': websockets, 'graphql': graphql_ops, 'grpc': grpc_rpcs}
 
+
+def _norm_api_path(p):
+    """Normalize URL path params (:id, {id}, ${id}) -> :param for Screen-to-API matching."""
+    p = (p or '').split('?')[0].strip()
+    p = re.sub(r'^https?://[^/]+', '', p)
+    p = re.sub(r'\$\{[^}]+\}', ':param', p)
+    p = re.sub(r'\{[^}]+\}|:[A-Za-z_]\w*', ':param', p)
+    p = '/' + '/'.join(s for s in p.split('/') if s)
+    return p
+
+
+def _scan_frontend(root):
+    """Scan Angular, React / Next.js, and Vue / Nuxt apps (standalone or inside a monorepo).
+
+    Extracts: frameworks, stateManagement, uiLibraries, routes (with auth guards),
+    apiCalls (HTTP calls made by UI screens/services), and brokenApiCalls (filled by linker).
+    """
+    fe_roots = []
+    seen_roots = set()
+    skip_dirs = {'node_modules', 'dist', 'build', '.next', '.nuxt', '.angular', '.git', 'coverage', 'tests', 'test', '__tests__', 'arch-wiki'}
+
+    frameworks, state_mgrs, ui_libs = [], [], []
+    fe_dep_map = {
+        '@angular/core': 'Angular', 'next': 'Next.js', 'nuxt': 'Nuxt', 'react': 'React', 'vue': 'Vue',
+    }
+    state_dep_map = {
+        '@ngrx/store': 'NgRx', '@reduxjs/toolkit': 'Redux Toolkit', 'redux': 'Redux',
+        'zustand': 'Zustand', '@tanstack/react-query': 'TanStack Query', 'pinia': 'Pinia',
+        'vuex': 'Vuex', 'mobx': 'MobX', 'jotai': 'Jotai',
+    }
+    ui_dep_map = {
+        'tailwindcss': 'Tailwind CSS', '@angular/material': 'Angular Material', 'primeng': 'PrimeNG',
+        '@mui/material': 'Material UI', 'antd': 'Ant Design', 'vuetify': 'Vuetify',
+        '@chakra-ui/react': 'Chakra UI', 'class-variance-authority': 'shadcn/ui',
+    }
+
+    # Find package.json files up to depth 2 that contain a frontend framework
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        rel = os.path.relpath(r, root).replace('\\', '/')
+        depth = 0 if rel == '.' else rel.count('/') + 1
+        if 'package.json' in fls:
+            try:
+                d = json.load(open(os.path.join(r, 'package.json'), encoding='utf-8'))
+                deps = {}
+                deps.update(d.get('dependencies') or {})
+                deps.update(d.get('devDependencies') or {})
+                matched_fw = [label for pkg, label in fe_dep_map.items() if pkg in deps]
+                if matched_fw:
+                    norm_r = os.path.normpath(os.path.abspath(r))
+                    if norm_r not in seen_roots:
+                        seen_roots.add(norm_r)
+                        fe_roots.append((norm_r, matched_fw))
+                    for fw_l in matched_fw:
+                        if fw_l not in frameworks:
+                            frameworks.append(fw_l)
+                    for pkg, label in state_dep_map.items():
+                        if pkg in deps and label not in state_mgrs:
+                            state_mgrs.append(label)
+                    for pkg, label in ui_dep_map.items():
+                        if pkg in deps and label not in ui_libs:
+                            ui_libs.append(label)
+            except Exception:
+                pass
+        if depth >= 2:
+            dirs[:] = []
+
+    if not fe_roots:
+        return {'frameworks': [], 'stateManagement': [], 'uiLibraries': [], 'routes': [], 'apiCalls': [], 'brokenApiCalls': []}
+
+    routes, api_calls = [], []
+    seen_routes, seen_calls = set(), set()
+
+    def _add_route(path, component, fw_name, rel_file, guards=None, lazy=False):
+        norm_p = '/' + '/'.join(s for s in (path or '').split('/') if s)
+        key = (fw_name, norm_p, component or '')
+        if key in seen_routes:
+            return
+        seen_routes.add(key)
+        routes.append({
+            'path': norm_p, 'component': component or 'Page', 'framework': fw_name,
+            'file': rel_file, 'guards': list(guards or []), 'lazy': bool(lazy),
+        })
+
+    def _add_call(method, url, caller, rel_file):
+        clean_url = (url or '').split('?')[0].strip()
+        if not clean_url or clean_url.startswith('#') or clean_url.endswith(('.png', '.svg', '.css', '.ico')):
+            return
+        norm_u = _norm_api_path(clean_url)
+        key = (method.upper(), norm_u, caller)
+        if key in seen_calls:
+            return
+        seen_calls.add(key)
+        api_calls.append({
+            'method': method.upper(), 'path': clean_url, 'normalizedPath': norm_u,
+            'caller': caller, 'file': rel_file,
+        })
+
+    for fe_root, fe_fws in fe_roots:
+        is_angular = 'Angular' in fe_fws
+        is_next = 'Next.js' in fe_fws
+        is_react = 'React' in fe_fws or is_next
+        is_nuxt = 'Nuxt' in fe_fws
+        is_vue = 'Vue' in fe_fws or is_nuxt
+
+        for r, dirs, fls in os.walk(fe_root):
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+            for f in sorted(fls):
+                if f.endswith('.d.ts') or re.search(r'\.(?:test|spec)\.(?:ts|tsx|js|jsx)$', f):
+                    continue
+                if not f.endswith(('.ts', '.tsx', '.js', '.jsx', '.vue')):
+                    continue
+                fp = os.path.join(r, f)
+                rel = os.path.relpath(fp, root).replace('\\', '/')
+                rel_fe = os.path.relpath(fp, fe_root).replace('\\', '/')
+                code = _js_strip_comments(_read(fp))
+
+                # 1. Next.js App Router (app/**/page.tsx) & Pages Router (pages/**/*.tsx)
+                if is_next and re.match(r'^(?:src/)?app/(?:.*/)?page\.(?:tsx|ts|jsx|js)$', rel_fe):
+                    seg_str = re.sub(r'^(?:src/)?app/', '', rel_fe)
+                    seg_str = re.sub(r'/?page\.(?:tsx|ts|jsx|js)$', '', seg_str)
+                    segs = [re.sub(r'^\[([^\]]+)\]$', r':\1', s) for s in seg_str.split('/') if s and not (s.startswith('(') and s.endswith(')'))]
+                    route_p = '/' + '/'.join(segs)
+                    comp = (segs[-1].lstrip(':').title() + 'Page') if segs else 'HomePage'
+                    _add_route(route_p, comp, 'Next.js', rel)
+
+                # 2. Nuxt file-based pages (pages/**/*.vue)
+                if is_nuxt and re.match(r'^(?:src/)?pages/.+\.vue$', rel_fe):
+                    seg_str = re.sub(r'^(?:src/)?pages/', '', rel_fe)[:-4]
+                    segs = [re.sub(r'^\[([^\]]+)\]$', r':\1', s) for s in seg_str.split('/') if s and s != 'index']
+                    route_p = '/' + '/'.join(segs)
+                    comp = (segs[-1].lstrip(':').title() + 'Page') if segs else 'IndexPage'
+                    _add_route(route_p, comp, 'Nuxt', rel)
+
+                # 3. Angular routes (*.routes.ts, *-routing.module.ts, or Routes array)
+                if is_angular and (re.search(r'(?:\.routes|-routing\.module)\.ts$', f) or 'Routes' in code):
+                    for am in re.finditer(r"\{\s*path\s*:\s*['\"]([^'\"]*)['\"]([^\{\}]{0,350})\}", code):
+                        rpath, body = am.group(1), am.group(2)
+                        if rpath == '**':
+                            continue
+                        cm = re.search(r'component\s*:\s*([A-Za-z_]\w*)', body)
+                        lc = re.search(r'load(?:Component|Children)\s*:', body)
+                        comp = cm.group(1) if cm else (re.search(r'then\s*\(\s*\w+\s*=>\s*\w+\.([A-Za-z_]\w*)', body).group(1) if re.search(r'then\s*\(\s*\w+\s*=>\s*\w+\.([A-Za-z_]\w*)', body) else (rpath.split('/')[-1].title() or 'Home'))
+                        gm = re.search(r'canActivate\s*:\s*\[([^\]]+)\]', body)
+                        guards = [g.strip() for g in gm.group(1).split(',') if g.strip()] if gm else []
+                        _add_route(rpath, comp, 'Angular', rel, guards=guards, lazy=bool(lc))
+
+                # 4. React Router (<Route path="..." element={<Comp />} /> & createBrowserRouter)
+                if is_react:
+                    for rm in re.finditer(r"<Route\b[^>]*\bpath\s*=\s*['\"]([^'\"]+)['\"]([^>]*)>", code):
+                        rpath, attrs = rm.group(1), rm.group(2)
+                        em = re.search(r'(?:element|Component)\s*=\s*\{\s*<?([A-Z]\w*)', attrs)
+                        _add_route(rpath, em.group(1) if em else 'RouteComponent', 'Next.js' if is_next else 'React', rel)
+                    if 'createBrowserRouter' in code or 'useRoutes' in code:
+                        for bm in re.finditer(r"\{\s*path\s*:\s*['\"]([^'\"]+)['\"]([^\{\}]{0,250})\}", code):
+                            rpath, body = bm.group(1), bm.group(2)
+                            em = re.search(r'(?:Component|element)\s*:\s*<?([A-Z]\w*)', body)
+                            _add_route(rpath, em.group(1) if em else 'RouteComponent', 'Next.js' if is_next else 'React', rel)
+
+                # 5. Vue Router (createRouter / routes array with path + component/meta)
+                if is_vue and ('createRouter' in code or 'VueRouter' in code or 'router' in f.lower()):
+                    for vm in re.finditer(r"\{\s*path\s*:\s*['\"]([^'\"]+)['\"]([^\{\}]{0,350}(?:\{[^}]*\})?[^\{\}]{0,120})\}", code):
+                        rpath, body = vm.group(1), vm.group(2)
+                        cm = re.search(r'(?:component|name)\s*:\s*(?:[\'"]([^\'"]+)[\'"]|([A-Za-z_]\w*))', body)
+                        comp = (cm.group(1) or cm.group(2)) if cm else 'VueView'
+                        guards = []
+                        if re.search(r'requiresAuth\s*:\s*true', body):
+                            guards.append('requiresAuth')
+                        rm_roles = re.search(r'roles\s*:\s*\[([^\]]+)\]', body)
+                        if rm_roles:
+                            guards.extend(re.findall(r"['\"]([^'\"]+)['\"]", rm_roles.group(1)))
+                        _add_route(rpath, comp, 'Nuxt' if is_nuxt else 'Vue', rel, guards=guards, lazy=('import(' in body))
+
+                # 6. Frontend HTTP API calls (Angular HttpClient, Axios, fetch, $fetch/useFetch)
+                stem = re.sub(r'\.(?:component|service|page|view|store|api|client)$', '', os.path.splitext(f)[0], flags=re.IGNORECASE)
+                caller_name = stem.replace('-', ' ').replace('_', ' ').title().replace(' ', '') or 'App'
+                for cm in re.finditer(r'\b(?:this\.http|httpClient|http|api|client|axios)\.(get|post|put|patch|delete)\s*(?:<[^>]*>)?\s*\(\s*[`\'"]([^`\'"]+)[`\'"]', code):
+                    _add_call(cm.group(1), cm.group(2), caller_name, rel)
+                for fm in re.finditer(r'\b(?:\$fetch|useFetch|fetch)\s*(?:<[^>]*>)?\s*\(\s*[`\'"]([^`\'"]+)[`\'"](?:\s*,\s*\{([^}]{0,180})\})?', code):
+                    url, opts = fm.group(1), fm.group(2) or ''
+                    mm = re.search(r"method\s*:\s*['\"]([A-Za-z]+)['\"]", opts)
+                    _add_call(mm.group(1) if mm else 'GET', url, caller_name, rel)
+
+    return {
+        'frameworks': frameworks,
+        'stateManagement': state_mgrs,
+        'uiLibraries': ui_libs,
+        'routes': routes,
+        'apiCalls': api_calls,
+        'brokenApiCalls': [],
+    }
+
+
+def _link_frontend_to_backend(frontend, modules, permissions):
+    """Link discovered Frontend API calls to Backend endpoints (ep['pages'], permissions.adminPages)
+    and flag any broken Frontend calls targeting missing Backend API routes."""
+    if not frontend or not frontend.get('apiCalls') or not modules:
+        return
+
+    # Index backend endpoints by (METHOD, normalized_path)
+    ep_map = {}
+    for mod in modules:
+        bp = mod.get('basePath', '/')
+        for ep in mod.get('endpoints', []):
+            full = (bp + ('' if ep.get('path') == '/' else ep.get('path', ''))).replace('//', '/')
+            ep_map[(ep.get('method', 'GET').upper(), _norm_api_path(full))] = (ep, full)
+
+    usage_by_full = {}
+    broken = []
+    seen_broken = set()
+    for call in frontend['apiCalls']:
+        m, np = call['method'], call['normalizedPath']
+        hit = ep_map.get((m, np))
+        if hit:
+            ep, full = hit
+            pages = ep.setdefault('pages', [])
+            if call['caller'] not in pages:
+                pages.append(call['caller'])
+            usage_by_full.setdefault((m, full), set()).add(call['caller'])
+        elif np.startswith(('/api/', '/v1/', '/v2/')):
+            bkey = (m, np, call['file'])
+            if bkey not in seen_broken:
+                seen_broken.add(bkey)
+                broken.append({'method': m, 'path': call['path'], 'caller': call['caller'], 'file': call['file']})
+
+    frontend['brokenApiCalls'] = broken
+
+    # Enrich permission adminPages when frontend pages call those endpoints
+    for det in (permissions or {}).get('details', []):
+        linked_pages = sorted({pg for e in det.get('endpoints', []) for pg in usage_by_full.get((e.get('method'), e.get('path')), set())})
+        if linked_pages:
+            det['adminPages'] = linked_pages
+
 def _js_package_type(pkg, rel):
     deps = {}
     for k in ('dependencies', 'devDependencies', 'peerDependencies'):
@@ -3618,6 +3868,11 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
                'laravel':{'language':'PHP',       'framework':'Laravel'},
                'rails':  {'language':'Ruby',      'framework':'Ruby on Rails'},
                'rust':   {'language':'Rust',      'framework':'Rust (Axum / Actix-web)'},
+               'angular':{'language':'TypeScript','framework':'Angular'},
+               'nextjs': {'language':'TypeScript','framework':'Next.js'},
+               'react':  {'language':_js_language(root),'framework':'React'},
+               'nuxt':   {'language':'TypeScript','framework':'Nuxt'},
+               'vue':    {'language':_js_language(root),'framework':'Vue.js'},
                'spring': {'language':'Java 17',   'framework':'Spring Boot'},
                'unknown':{'language':'TypeScript','framework':'Express.js'}}.get(fw,{'language':'TypeScript','framework':'Express.js'})
 
@@ -3751,6 +4006,8 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
 
     schemas = _scan_schemas(root, fw)
     realtime_rpc = _scan_realtime_and_rpc(root)
+    frontend = _scan_frontend(root)
+    _link_frontend_to_backend(frontend, modules, permissions)
 
     scaffold = {
         "meta": {
@@ -3789,7 +4046,8 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
         "permissions": permissions,
         "sqlQueries": sql_queries,
         "messaging": messaging,
-        "realtimeAndRpc": realtime_rpc
+        "realtimeAndRpc": realtime_rpc,
+        "frontend": frontend
     }
 
     if skip_overrides:
@@ -3853,6 +4111,9 @@ def check_architecture(target_root=None, placeholder_sql=False, skip_overrides=F
     new_msg = len(fresh.get('messaging', {}).get('listeners', [])) + len(fresh.get('messaging', {}).get('producers', []))
     if old_msg != new_msg:
         diffs.append(f"~ Messaging count changed: {old_msg} -> {new_msg}")
+
+    for bc in (fresh.get('frontend') or {}).get('brokenApiCalls', []):
+        diffs.append(f"! Broken Frontend API call ({bc['file']}): {bc['method']} {bc['path']} not found in backend")
 
     return (len(diffs) == 0), diffs
 
@@ -4439,11 +4700,21 @@ def build_openapi_spec(data):
                 "responses": {"200": {"description": "System Operational"}}
             }
 
+    _oa_type_map = {'str': 'string', 'string': 'string', 'int': 'integer', 'integer': 'integer',
+                    'float': 'number', 'number': 'number', 'decimal': 'number', 'bool': 'boolean', 'boolean': 'boolean'}
     for sch in swagger_schemas.get('schemas', []):
-        spec['components']['schemas'][sch.get('name')] = {
-            "type": "object",
-            "description": sch.get('description')
-        }
+        if not isinstance(sch, dict) or not sch.get('name'):
+            continue
+        props = {}
+        for fld in sch.get('fields') or []:
+            if isinstance(fld, dict) and fld.get('name'):
+                raw_t = str(fld.get('type', 'string')).strip().rstrip('?').lower()
+                oa_t = 'array' if ('[]' in raw_t or raw_t.startswith('list')) else _oa_type_map.get(raw_t, 'string')
+                props[fld['name']] = {"type": oa_t, "description": f"Source type: {fld.get('type', 'string')}"}
+        schema_obj = {"type": "object", "description": sch.get('description') or f"Extracted from {sch.get('source', 'codebase')}"}
+        if props:
+            schema_obj["properties"] = props
+        spec['components']['schemas'][sch.get('name')] = schema_obj
 
     return spec
 
@@ -4470,6 +4741,16 @@ def generate_html(data, target_dir=None):
     messaging = data.get('messaging') or {}
     msg_listeners = messaging.get('listeners', [])
     msg_producers = messaging.get('producers', [])
+    realtime_rpc = data.get('realtimeAndRpc') or {}
+    rt_ws = realtime_rpc.get('websockets', [])
+    rt_gql = realtime_rpc.get('graphql', [])
+    rt_grpc = realtime_rpc.get('grpc', [])
+    rt_total = len(rt_ws) + len(rt_gql) + len(rt_grpc)
+    frontend_data = data.get('frontend') or {}
+    fe_routes = frontend_data.get('routes', [])
+    fe_calls = frontend_data.get('apiCalls', [])
+    fe_broken = frontend_data.get('brokenApiCalls', [])
+    has_frontend = bool(frontend_data.get('frameworks') or fe_routes or fe_calls)
     _all_eps = [ep for m in modules for ep in m.get('endpoints', [])] + list(system_endpoints)
     public_ep_count = sum(1 for ep in _all_eps if not ep.get('auth', False))
     auth_ep_count = sum(1 for ep in _all_eps if ep.get('auth', False))
@@ -5621,6 +5902,14 @@ def generate_html(data, target_dir=None):
                 <div class="nav-btn-left"><span>&#128227;</span> <span>Messaging</span></div>
                 <span class="nav-count">{len(msg_listeners) + len(msg_producers)}</span>
             </button>''' if (msg_listeners or msg_producers) else ''}
+            {f'''<button class="nav-btn" onclick="showTab('frontend', this)">
+                <div class="nav-btn-left"><span>🖥️</span> <span>Frontend & UI</span></div>
+                <span class="nav-count">{len(fe_routes)}</span>
+            </button>''' if has_frontend else ''}
+            {f'''<button class="nav-btn" onclick="showTab('realtime', this)">
+                <div class="nav-btn-left"><span>⚡</span> <span>Realtime & RPC</span></div>
+                <span class="nav-count">{rt_total}</span>
+            </button>''' if rt_total else ''}
             <button class="nav-btn" onclick="showTab('infra', this)">
                 <div class="nav-btn-left"><span>&#128187;</span> <span>Infrastructure</span></div>
                 <span class="nav-count">{len(infrastructure)}</span>
@@ -6417,7 +6706,67 @@ flowchart TD
             </p>
         </div>
     </div>
+"""
 
+    if has_frontend:
+        fw_tags = "".join([f'<span class="tag tb">{html.escape(x)}</span>' for x in frontend_data.get('frameworks', [])])
+        st_tags = "".join([f'<span class="tag tp">{html.escape(x)}</span>' for x in frontend_data.get('stateManagement', [])])
+        ui_tags = "".join([f'<span class="tag tg">{html.escape(x)}</span>' for x in frontend_data.get('uiLibraries', [])])
+        fe_rows = ""
+        for rt in fe_routes:
+            g_str = "".join([f'<span class="tag tp">🔒 {html.escape(g)}</span>' for g in rt.get('guards', [])])
+            lazy_str = '<span class="tag">lazy</span>' if rt.get('lazy') else ''
+            fe_rows += f"""
+            <div class="endpoint">
+                <span class="method GET">{html.escape(rt.get('framework', 'UI'))}</span>
+                <div style="flex:1">
+                    <div class="ep-path">{html.escape(rt.get('path', '/'))} {g_str} {lazy_str}</div>
+                    <div class="ep-desc">{html.escape(rt.get('component', ''))} · <code>{html.escape(rt.get('file', ''))}</code></div>
+                </div>
+            </div>"""
+        broken_html = ""
+        for bc in fe_broken:
+            broken_html += f"""
+            <div class="endpoint" style="border-left:3px solid var(--red);">
+                <span class="method DELETE">{html.escape(bc.get('method', 'GET'))}</span>
+                <div style="flex:1">
+                    <div class="ep-path">{html.escape(bc.get('path', ''))}</div>
+                    <div class="ep-desc">Called from <strong>{html.escape(bc.get('caller', ''))}</strong> (<code>{html.escape(bc.get('file', ''))}</code>) — no matching Backend endpoint found</div>
+                </div>
+            </div>"""
+        html_content += f"""
+    <!-- FRONTEND & UI MAP -->
+    <div class="section" id="sec-frontend">
+        <div class="sec-title">🖥️ Frontend & UI Architecture</div>
+        <div class="card" style="margin-bottom:16px;">
+            <div class="card-title" style="margin-bottom:10px;">Frontend Stack</div>
+            <div>{fw_tags} {st_tags} {ui_tags}</div>
+        </div>
+        {f'<div class="card" style="margin-bottom:16px; border-color:var(--red);"><div class="card-title" style="color:var(--red); margin-bottom:10px;">⚠️ Broken Frontend → Backend API Calls ({len(fe_broken)})</div>{broken_html}</div>' if broken_html else ''}
+        <div class="card">
+            <div class="card-title" style="margin-bottom:10px;">UI Routes & Guards ({len(fe_routes)})</div>
+            {fe_rows or '<p class="card-desc">No explicit frontend routes detected.</p>'}
+        </div>
+    </div>
+"""
+
+    if rt_total:
+        rt_items = ""
+        for w in rt_ws:
+            rt_items += f'<div class="endpoint"><span class="method GET">WS</span><div style="flex:1"><div class="ep-path">{html.escape(w.get("eventOrPath", ""))}</div><div class="ep-desc">{html.escape(w.get("framework", "WebSocket"))} · <code>{html.escape(w.get("file", ""))}</code></div></div></div>'
+        for g in rt_gql:
+            rt_items += f'<div class="endpoint"><span class="method POST">GQL</span><div style="flex:1"><div class="ep-path">{html.escape(g.get("operation", ""))} · {html.escape(g.get("name", ""))}</div><div class="ep-desc">Returns <code>{html.escape(g.get("returnType", ""))}</code> · <code>{html.escape(g.get("file", ""))}</code></div></div></div>'
+        for r in rt_grpc:
+            rt_items += f'<div class="endpoint"><span class="method PUT">gRPC</span><div style="flex:1"><div class="ep-path">{html.escape(r.get("service", ""))}.{html.escape(r.get("method", ""))}</div><div class="ep-desc"><code>{html.escape(r.get("request", ""))} → {html.escape(r.get("response", ""))}</code> · <code>{html.escape(r.get("file", ""))}</code></div></div></div>'
+        html_content += f"""
+    <!-- REALTIME & RPC -->
+    <div class="section" id="sec-realtime">
+        <div class="sec-title">⚡ Realtime & RPC Protocols ({rt_total})</div>
+        <div class="card">{rt_items}</div>
+    </div>
+"""
+
+    html_content += f"""
 
     </main>
 </div>

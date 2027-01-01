@@ -75,6 +75,7 @@ If the project needs scanner corrections, also copy `templates/arch_overrides.ex
   - **PHP:** Laravel (`composer.json`, `routes/api.php`, `Route::prefix()->middleware()->group()`, `apiResource`)
   - **Ruby:** Ruby on Rails (`Gemfile`, `config/routes.rb`, `namespace`, `resources`)
   - **Rust:** Axum & Actix-web (`Cargo.toml`, `.route()`, `#[get]`/`#[post]`, `web::scope`)
+  - **Frontend (Full-Stack & Standalone):** Angular (`*.routes.ts`, `canActivate`, `HttpClient`), React & Next.js (`app/**/page.tsx`, React Router, `fetch`/`axios`), Vue & Nuxt (`pages/**/*.vue`, Vue Router, `$fetch`/`useFetch`), with automatic **Screen-to-API Linking** and **Broken API Call Detection** in `--check`.
 
 - **Incremental Sync (After Adding Features / Endpoints / Queries):**
   ```bash

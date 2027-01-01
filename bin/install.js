@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-console.log('🏛️  Installing arch-wiki AI Skill (v2.1.0)...\n');
+console.log('🏛️  Installing arch-wiki AI Skill (v2.2.0)...\n');
 
 const rootDir = path.join(__dirname, '..');
 const skillFile = path.join(rootDir, 'SKILL.md');
