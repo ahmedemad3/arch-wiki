@@ -2657,6 +2657,177 @@ def _scan_messaging_java(root):
                 producers.append(entry)
     return {'listeners': listeners, 'producers': producers}
 
+def _scan_sql_node(root, modules=None):
+    """Extract real Prisma, Mongoose, TypeORM, and raw SQL queries from Node.js/TS sources."""
+    queries, seen = [], set()
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'test', 'tests', '__tests__', 'arch-wiki')]
+        for f in sorted(fls):
+            if not f.endswith(('.ts', '.js', '.mjs', '.cjs')) or f.endswith('.d.ts') or re.search(r'\.(?:test|spec)\.', f):
+                continue
+            rf = os.path.join(r, f)
+            code = _js_strip_comments(_read(rf))
+            rel = os.path.relpath(rf, root).replace('\\', '/')
+            mod_name = os.path.splitext(f)[0].replace('.service', '').replace('.repository', '').replace('-', ' ').replace('_', ' ').title()
+
+            def _add(label, fn_name, purpose, qtype, tables, stmt):
+                key = (rel, fn_name, stmt)
+                if key in seen:
+                    return
+                seen.add(key)
+                queries.append({
+                    'label': label, 'module': mod_name, 'function': fn_name,
+                    'purpose': purpose, 'file': rel, 'queryType': qtype,
+                    'tables': tables, 'endpoints': [], 'sql': stmt.strip(),
+                })
+
+            # 1. Prisma: prisma.<model>.<op>(...)
+            for pm in re.finditer(r'\bprisma\.([a-zA-Z_]\w*)\.(findMany|findUnique|findFirst|create|createMany|update|updateMany|upsert|delete|deleteMany|count|aggregate|groupBy)\s*\(', code):
+                model, op = pm.group(1), pm.group(2)
+                _add(f"PRISMA {op} {model}", f"prisma.{model}.{op}()",
+                     f"Prisma ORM {op} operation on {model}", 'prisma', [model], f"prisma.{model}.{op}(...)")
+
+            # 2. Mongoose: Model.<op>(...)
+            for mm in re.finditer(r'\b([A-Z][A-Za-z0-9_]*)\.(find|findOne|findById|findByIdAndUpdate|findOneAndUpdate|findOneAndDelete|create|insertMany|updateOne|updateMany|deleteOne|deleteMany|aggregate|countDocuments)\s*\(', code):
+                model, op = mm.group(1), mm.group(2)
+                if model in ('Object', 'Array', 'Promise', 'JSON', 'Math', 'Number', 'String', 'Date', 'Buffer', 'Router', 'Express'):
+                    continue
+                _add(f"MONGOOSE {op} {model}", f"{model}.{op}()",
+                     f"Mongoose ODM {op} query on {model} collection", 'mongoose', [model.lower()], f"{model}.{op}(...)")
+
+            # 3. TypeORM: createQueryBuilder('alias')
+            for tm in re.finditer(r'\.createQueryBuilder\s*\(\s*[\'"]([^\'"]+)[\'"]\s*\)', code):
+                alias = tm.group(1)
+                _add(f"TYPEORM query {alias}", f"createQueryBuilder({alias})",
+                     f"TypeORM QueryBuilder query on {alias}", 'typeorm', [alias], f"createQueryBuilder('{alias}')")
+
+            # 4. Raw SQL strings in .query(...) / .raw(...) / $queryRaw`...`
+            for sm in re.finditer(r'(?:\.(?:query|raw|execute)\s*\(|\$(?:queryRaw|executeRaw)\s*)\s*([`\'"])([\s\S]*?)\1', code):
+                sql = sm.group(2).strip()
+                if not _looks_like_sql(sql):
+                    continue
+                tables = _sql_tables(sql)
+                verb = re.match(r'\s*\(?\s*(\w+)', sql).group(1).upper()
+                _add(f"{verb} {tables[0] if tables else mod_name}", f"{os.path.splitext(f)[0]}.query()",
+                     "Raw SQL query executed from Node.js", 'sql', tables, sql)
+    return queries
+
+def _scan_sql_python(root, modules=None):
+    """Extract real SQLAlchemy, Django ORM, and raw SQL queries from Python sources."""
+    queries, seen = [], set()
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('__pycache__', 'venv', '.venv', '.git', 'tests', 'test', 'migrations', 'node_modules', 'arch-wiki')]
+        for f in sorted(fls):
+            if not f.endswith('.py') or f.startswith('test_'):
+                continue
+            rf = os.path.join(r, f)
+            code = _py_strip_comments(_read(rf))
+            rel = os.path.relpath(rf, root).replace('\\', '/')
+            mod_name = os.path.splitext(f)[0].replace('_', ' ').title()
+
+            def _add(label, fn_name, purpose, qtype, tables, stmt):
+                key = (rel, fn_name, stmt)
+                if key in seen:
+                    return
+                seen.add(key)
+                queries.append({
+                    'label': label, 'module': mod_name, 'function': fn_name,
+                    'purpose': purpose, 'file': rel, 'queryType': qtype,
+                    'tables': tables, 'endpoints': [], 'sql': stmt.strip(),
+                })
+
+            # 1. SQLAlchemy 2.0 select(Model) or 1.x session.query(Model)
+            for sam in re.finditer(r'(?:\bselect|session\.query|db\.query)\s*\(\s*([A-Z][A-Za-z0-9_]*)', code):
+                model = sam.group(1)
+                _add(f"SQLALCHEMY SELECT {model}", f"select({model})",
+                     f"SQLAlchemy ORM query on {model}", 'sqlalchemy', [model], f"select({model})")
+
+            # 2. Django ORM: Model.objects.<op>(...)
+            for dm in re.finditer(r'\b([A-Z][A-Za-z0-9_]*)\.objects\.(all|filter|get|create|update|delete|exclude|select_related|prefetch_related|aggregate|annotate|bulk_create)\s*\(', code):
+                model, op = dm.group(1), dm.group(2)
+                _add(f"DJANGO {op} {model}", f"{model}.objects.{op}()",
+                     f"Django ORM {op} query on {model}", 'django-orm', [model.lower()], f"{model}.objects.{op}(...)")
+
+            # 3. Raw SQL strings in execute(...) / text(...)
+            for rm in re.finditer(r'(?:\.execute|text)\s*\(\s*(?:f|r)?([\'"]{1,3})([\s\S]*?)\1', code):
+                sql = rm.group(2).strip()
+                if not _looks_like_sql(sql):
+                    continue
+                tables = _sql_tables(sql)
+                verb = re.match(r'\s*\(?\s*(\w+)', sql).group(1).upper()
+                _add(f"{verb} {tables[0] if tables else mod_name}", f"{os.path.splitext(f)[0]}.execute()",
+                     "Raw SQL executed from Python", 'sql', tables, sql)
+    return queries
+
+def _scan_messaging_node(root):
+    """Extract BullMQ, KafkaJS, and RabbitMQ (amqplib) listeners and producers in Node.js/TS."""
+    listeners, producers = [], []
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'test', 'tests', '__tests__', 'arch-wiki')]
+        for f in sorted(fls):
+            if not f.endswith(('.ts', '.js', '.mjs', '.cjs')) or f.endswith('.d.ts') or re.search(r'\.(?:test|spec)\.', f):
+                continue
+            rf = os.path.join(r, f)
+            code = _js_strip_comments(_read(rf))
+            rel = os.path.relpath(rf, root).replace('\\', '/')
+            stem = os.path.splitext(f)[0]
+
+            # BullMQ: new Worker('queue', ...) & new Queue('queue') / queue.add('job', ...)
+            for wm in re.finditer(r'new\s+Worker\s*\(\s*[\'"]([^\'"]+)[\'"]', code):
+                listeners.append({'broker': 'bullmq', 'topics': [wm.group(1)], 'handler': f"{stem}.worker()", 'file': rel})
+            for qm in re.finditer(r'new\s+Queue\s*\(\s*[\'"]([^\'"]+)[\'"]', code):
+                producers.append({'broker': 'bullmq', 'topic': qm.group(1), 'handler': f"{stem}.enqueue()", 'file': rel})
+
+            # KafkaJS: consumer.subscribe({ topic / topics }) & producer.send({ topic })
+            for km in re.finditer(r'\.subscribe\s*\(\s*\{[^}]*topics?\s*:\s*(?:\[([^\]]+)\]|[\'"]([^\'"]+)[\'"])', code):
+                topics = re.findall(r"['\"]([^'\"]+)['\"]", km.group(1)) if km.group(1) else [km.group(2)]
+                if topics:
+                    listeners.append({'broker': 'kafka', 'topics': topics, 'handler': f"{stem}.subscribe()", 'file': rel})
+            for ks in re.finditer(r'\.send\s*\(\s*\{[^}]*topic\s*:\s*[\'"]([^\'"]+)[\'"]', code):
+                producers.append({'broker': 'kafka', 'topic': ks.group(1), 'handler': f"{stem}.send()", 'file': rel})
+
+            # RabbitMQ (amqplib): channel.consume('q') / sendToQueue('q') / publish('ex', 'rk')
+            for rc in re.finditer(r'\.consume\s*\(\s*[\'"]([^\'"]+)[\'"]', code):
+                listeners.append({'broker': 'rabbitmq', 'topics': [rc.group(1)], 'handler': f"{stem}.consume()", 'file': rel})
+            for rq in re.finditer(r'\.sendToQueue\s*\(\s*[\'"]([^\'"]+)[\'"]', code):
+                producers.append({'broker': 'rabbitmq', 'topic': rq.group(1), 'handler': f"{stem}.sendToQueue()", 'file': rel})
+            for rp in re.finditer(r'\.publish\s*\(\s*[\'"]([^\'"]+)[\'"]\s*,\s*[\'"]([^\'"]+)[\'"]', code):
+                producers.append({'broker': 'rabbitmq', 'topic': f"{rp.group(1)}/{rp.group(2)}", 'handler': f"{stem}.publish()", 'file': rel})
+
+    return {'listeners': listeners, 'producers': producers}
+
+def _scan_messaging_python(root):
+    """Extract Celery (@task/@shared_task, .delay/.apply_async) and FastStream listeners/producers."""
+    listeners, producers = [], []
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('__pycache__', 'venv', '.venv', '.git', 'tests', 'test', 'node_modules', 'arch-wiki')]
+        for f in sorted(fls):
+            if not f.endswith('.py') or f.startswith('test_'):
+                continue
+            rf = os.path.join(r, f)
+            code = _py_strip_comments(_read(rf))
+            rel = os.path.relpath(rf, root).replace('\\', '/')
+            stem = os.path.splitext(f)[0]
+
+            # Celery tasks: @shared_task / @app.task / @celery.task
+            for cm in re.finditer(r'@(?:shared_task|\w+\.task)(?:\s*\(([^)]*)\))?\s*\n\s*(?:async\s+)?def\s+(\w+)', code):
+                args, fn_name = cm.group(1) or '', cm.group(2)
+                nm = re.search(r"name\s*=\s*['\"]([^'\"]+)['\"]", args)
+                topic = nm.group(1) if nm else fn_name
+                listeners.append({'broker': 'celery', 'topics': [topic], 'handler': f"{stem}.{fn_name}()", 'file': rel})
+
+            # Celery producers: task_fn.delay(...) / task_fn.apply_async(...)
+            for cp in re.finditer(r'\b([a-zA-Z_]\w*)\.(delay|apply_async)\s*\(', code):
+                producers.append({'broker': 'celery', 'topic': cp.group(1), 'handler': f"{stem}.{cp.group(1)}.{cp.group(2)}()", 'file': rel})
+
+            # FastStream: @broker.subscriber('topic') & broker.publish(..., 'topic')
+            for fs in re.finditer(r'@\w+\.subscriber\s*\(\s*[\'"]([^\'"]+)[\'"]', code):
+                listeners.append({'broker': 'faststream', 'topics': [fs.group(1)], 'handler': f"{stem}.subscriber()", 'file': rel})
+            for fp in re.finditer(r'\b\w+\.publish\s*\([^)]*?(?:queue|topic|subject|channel)\s*=\s*[\'"]([^\'"]+)[\'"]', code):
+                producers.append({'broker': 'faststream', 'topic': fp.group(1), 'handler': f"{stem}.publish()", 'file': rel})
+
+    return {'listeners': listeners, 'producers': producers}
+
 def _js_package_type(pkg, rel):
     deps = {}
     for k in ('dependencies', 'devDependencies', 'peerDependencies'):
@@ -3226,7 +3397,7 @@ def _system_endpoints(fw, java_info=None):
     return [{"method": "GET", "path": "/health", "auth": False, "description": "Health check endpoint"}]
 
 
-def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=False):
+def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=False, write_file=True):
     """Scan the codebase and generate architecture.json automatically.
 
     placeholder_sql=True restores the legacy per-endpoint SQL placeholders for
@@ -3332,15 +3503,32 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
     # 7. System arch diagram
     sys_diag = _build_sys_diagram(modules, infrastructure)
 
-    # 8. Core Layer & SQL Queries
+    # 8. Core Layer, Messaging & SQL Queries
     core_layer = _scan_core_layer(root, fw, java_info.get('buildFile'))
-    messaging = _scan_messaging_java(root) if fw in ('spring', 'java') else {'listeners': [], 'producers': []}
+    if fw in ('spring', 'java'):
+        messaging = _scan_messaging_java(root)
+    elif fw in ('express', 'nestjs', 'fastify'):
+        messaging = _scan_messaging_node(root)
+    elif fw in ('fastapi', 'django', 'flask'):
+        messaging = _scan_messaging_python(root)
+    else:
+        messaging = {'listeners': [], 'producers': []}
     if messaging['listeners'] or messaging['producers']:
         print(f"[arch-wiki] Messaging: {len(messaging['listeners'])} listener(s), {len(messaging['producers'])} producer(s)")
 
     if fw in ('spring', 'java') and not placeholder_sql:
         sql_queries = _scan_sql_java(root, modules)
         print(f"[arch-wiki] SQL: {len(sql_queries)} quer{'y' if len(sql_queries) == 1 else 'ies'} extracted from Java sources")
+    elif fw in ('express', 'nestjs', 'fastify') and not placeholder_sql:
+        real_sql = _scan_sql_node(root, modules)
+        sql_queries = real_sql if real_sql else _placeholder_sql(modules, fw)
+        if real_sql:
+            print(f"[arch-wiki] SQL/ORM: {len(real_sql)} quer{'y' if len(real_sql) == 1 else 'ies'} extracted from Node.js sources")
+    elif fw in ('fastapi', 'django', 'flask') and not placeholder_sql:
+        real_sql = _scan_sql_python(root, modules)
+        sql_queries = real_sql if real_sql else _placeholder_sql(modules, fw)
+        if real_sql:
+            print(f"[arch-wiki] SQL/ORM: {len(real_sql)} quer{'y' if len(real_sql) == 1 else 'ies'} extracted from Python sources")
     else:
         sql_queries = _placeholder_sql(modules, fw)
 
@@ -3367,9 +3555,24 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
             swagger_meta = {'openapi': '3.0.0', 'servedAt': '/v2/api-docs', 'swaggerUi': '/swagger-ui/'}
         else:
             swagger_meta = {'openapi': '3.0.0', 'servedAt': 'not detected (add springdoc-openapi)', 'swaggerUi': None}
-    else:  # Express / NestJS / FastAPI keep the historical defaults unless Swagger UI route was detected
-        local_url = 'http://localhost:3000'
-        swagger_meta = {'openapi': '3.0.0', 'servedAt': detected_swagger_ui or '/api/docs', 'swaggerUi': detected_swagger_ui}
+    else:
+        fw_defaults = {
+            'nestjs':  ('http://localhost:3000', '/api/docs', '/api/docs'),
+            'fastify': ('http://localhost:3000', '/documentation/json', '/documentation'),
+            'django':  ('http://localhost:8000', '/api/schema/', '/api/schema/swagger-ui/'),
+            'flask':   ('http://localhost:5000', '/apidocs', '/apidocs'),
+            'go':      ('http://localhost:8080', '/swagger/doc.json', '/swagger/index.html'),
+            'dotnet':  ('http://localhost:5000', '/swagger/v1/swagger.json', '/swagger'),
+            'laravel': ('http://localhost:8000', '/api/documentation', '/api/documentation'),
+            'rails':   ('http://localhost:3000', '/api-docs', '/api-docs'),
+            'rust':    ('http://localhost:8080', '/api-docs/openapi.json', '/swagger-ui'),
+        }
+        if fw in fw_defaults:
+            local_url, default_served, default_ui = fw_defaults[fw]
+            swagger_meta = {'openapi': '3.0.0', 'servedAt': detected_swagger_ui or default_served, 'swaggerUi': detected_swagger_ui or default_ui}
+        else:  # Express / FastAPI keep historical defaults unless Swagger UI route was detected
+            local_url = 'http://localhost:3000'
+            swagger_meta = {'openapi': '3.0.0', 'servedAt': detected_swagger_ui or '/api/docs', 'swaggerUi': detected_swagger_ui}
 
     prerequisites = _scan_prerequisites(root, fw, infrastructure, workspaces, java_info)
 
@@ -3418,11 +3621,63 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
     else:
         scaffold = _apply_overrides(scaffold, root, arch_dir)
 
-    with open(json_path, 'w', encoding='utf-8') as f:
-        json.dump(scaffold, f, indent=2)
-
-    print(f"[arch-wiki] Generated architecture.json -> {json_path}")
+    if write_file:
+        with open(json_path, 'w', encoding='utf-8') as f:
+            json.dump(scaffold, f, indent=2)
+        print(f"[arch-wiki] Generated architecture.json -> {json_path}")
     return scaffold
+
+
+def check_architecture(target_root=None, placeholder_sql=False, skip_overrides=False):
+    """CI Drift Gate (--check): compare in-memory scan against committed docs/architecture/architecture.json.
+
+    Returns (ok: bool, diffs: list[str]). Never modifies files on disk.
+    """
+    root = target_root or os.getcwd()
+    arch_dir = os.path.join(root, 'docs', 'architecture') if os.path.basename(root) != 'architecture' else root
+    json_path = os.path.join(arch_dir, 'architecture.json')
+    if not os.path.isfile(json_path):
+        return False, [f"Missing {os.path.relpath(json_path, root).replace(os.sep, '/')} — run with --init first"]
+
+    existing = json.load(open(json_path, encoding='utf-8'))
+    fresh = init_architecture(root, placeholder_sql=placeholder_sql, skip_overrides=skip_overrides, write_file=False)
+    diffs = []
+
+    def _ep_set(d):
+        out = set()
+        for m in d.get('modules', []):
+            bp = m.get('basePath', '/')
+            for ep in m.get('endpoints', []):
+                full = (bp + ('' if ep.get('path') == '/' else ep.get('path', ''))).replace('//', '/')
+                out.add(f"{ep.get('method', 'GET')} {full}")
+        return out
+
+    old_eps, new_eps = _ep_set(existing), _ep_set(fresh)
+    for ep in sorted(new_eps - old_eps):
+        diffs.append(f"+ Endpoint added in code (not in architecture.json): {ep}")
+    for ep in sorted(old_eps - new_eps):
+        diffs.append(f"- Endpoint removed from code (stale in architecture.json): {ep}")
+
+    old_infra = {s.get('id') for s in existing.get('infrastructure', [])}
+    new_infra = {s.get('id') for s in fresh.get('infrastructure', [])}
+    for sid in sorted(new_infra - old_infra):
+        diffs.append(f"+ Infrastructure service added: {sid}")
+    for sid in sorted(old_infra - new_infra):
+        diffs.append(f"- Infrastructure service removed: {sid}")
+
+    old_perms = set(existing.get('permissions', {}).get('catalog', []))
+    new_perms = set(fresh.get('permissions', {}).get('catalog', []))
+    for p in sorted(new_perms - old_perms):
+        diffs.append(f"+ Permission added: {p}")
+    for p in sorted(old_perms - new_perms):
+        diffs.append(f"- Permission removed: {p}")
+
+    old_msg = len(existing.get('messaging', {}).get('listeners', [])) + len(existing.get('messaging', {}).get('producers', []))
+    new_msg = len(fresh.get('messaging', {}).get('listeners', [])) + len(fresh.get('messaging', {}).get('producers', []))
+    if old_msg != new_msg:
+        diffs.append(f"~ Messaging count changed: {old_msg} -> {new_msg}")
+
+    return (len(diffs) == 0), diffs
 
 
 def _placeholder_sql(modules, fw):
@@ -6356,6 +6611,18 @@ if __name__ == '__main__':
     os.makedirs(arch_dir, exist_ok=True)
     json_path = os.path.join(arch_dir, 'architecture.json')
     has_json = os.path.isfile(json_path)
+
+    if '--check' in sys.argv:
+        ok, diffs = check_architecture(target_path, placeholder_sql='--placeholder-sql' in sys.argv,
+                                       skip_overrides='--skip-overrides' in sys.argv)
+        if ok:
+            print("[arch-wiki] CHECK PASS — architecture.json is in sync with codebase.")
+            sys.exit(0)
+        print(f"[arch-wiki] CHECK FAILED — {len(diffs)} drift item(s) detected:")
+        for d in diffs:
+            print(f"  {d}")
+        print("[arch-wiki] Run with --sync to update docs/architecture/architecture.json.")
+        sys.exit(1)
 
     if '--init' in sys.argv or '--rescan' in sys.argv or '--sync' in sys.argv or not has_json:
         if has_json:

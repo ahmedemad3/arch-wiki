@@ -66,9 +66,12 @@ Beyond serving as an interactive dashboard, `architecture.json` acts as a **mach
 | **Ruby** | **Ruby on Rails** | `Gemfile` detection, `config/routes.rb`, nested `namespace`/`scope`, `resources` (including `only:`), and explicit HTTP verbs |
 | **Rust** | **Axum / Actix-web** | `Cargo.toml` detection, Axum `.route(..., get().post())` chains & Actix-web `#[get]`/`#[post]` attributes + `web::scope(...)` |
 
-> **Built-in Hygiene & Multi-Language Verification:**
-> - Automatically excludes `node_modules/`, `dist/`, `build/`, `target/`, `vendor/`, `tests/`, `*.test.*`, `*.spec.*`, and nested `arch-wiki/` folders to prevent self-ingestion or test-file pollution.
-> - Verified by **100 automated `pytest` tests** across all supported languages (`pytest -v`).
+> **Built-in Production Capabilities (v2):**
+> - **Real SQL & ORM Extraction:** Extracts actual queries from Java (`@Query`, JPQL, Native SQL, CTEs), Node.js (**Prisma**, **Mongoose**, **TypeORM**, raw `pool.query`), and Python (**SQLAlchemy**, **Django ORM**, raw `execute`) — with graceful fallback to placeholders when none are present.
+> - **Multi-Language Async Messaging Topology:** Detects listeners and producers across Java (**Kafka**, **RabbitMQ**, **JMS**, **SQS**), Node.js (**BullMQ**, **KafkaJS**, **amqplib**), and Python (**Celery**, **FastStream**).
+> - **Framework-Native OpenAPI & Port Defaults:** Automatically configures local server ports and OpenAPI/Swagger endpoints per framework (e.g., Django/Laravel `:8000`, .NET/Flask `:5000`, Go/Rust `:8080`, Springdoc 3.1.0).
+> - **CI Drift Gate (`--check`):** Run `python docs/architecture/build_html.py --check` in CI/CD to fail PRs (`exit 1`) if endpoints, Docker services, permissions, or messaging handlers drift from committed `architecture.json` (strictly read-only).
+> - **Clean Hygiene & Cross-Platform CI:** Automatically excludes `node_modules/`, `dist/`, `build/`, `target/`, `vendor/`, `tests/`, `*.test.*`, `*.spec.*`, and nested `arch-wiki/` folders; verified by **104 automated `pytest` tests** across Linux & Windows (Python 3.11 & 3.12).
 
 ---
 
