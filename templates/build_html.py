@@ -1,3 +1,4 @@
+import copy
 import json
 import html
 import os
@@ -4122,21 +4123,82 @@ def _link_frontend_to_backend(frontend, modules, permissions, root=None, fw=None
     if not frontend:
         return
     if not frontend.get('apiCalls') or not modules:
-        # Still expose pageContracts for standalone frontends with routes
-        if frontend.get('routes'):
-            frontend['pageContracts'] = [
-                {
-                    'name': rt.get('component', 'Page'),
-                    'path': rt.get('path', '/'),
-                    'framework': rt.get('framework', 'UI'),
-                    'file': rt.get('componentFile') or rt.get('file', ''),
-                    'guards': list(rt.get('guards', [])),
-                    'lazy': bool(rt.get('lazy')),
-                    'status': 'static',
-                    'endpoints': [],
-                }
-                for rt in frontend['routes']
-            ]
+        # Standalone Frontend (no local Backend modules): surface outgoing calls as 'external' on Page Cards
+        # without marking them broken so CI --check stays green.
+        api_calls = frontend.get('apiCalls') or []
+        assigned_idxs = set()
+        for c in api_calls:
+            c['linkStatus'] = 'external'
+            c['backendUrl'] = None
+            c['pathParams'] = {'fe': _extract_path_params(c.get('path', '')), 'be': []}
+            c['queryParamsDetail'] = {'fe': list(c.get('queryParams') or []), 'be': []}
+            c['requestBody'] = {'fe': list(c.get('bodyFields') or []), 'be': None}
+            c['responseSchema'] = {'fe': c.get('responseType'), 'be': None}
+            c['statusCodes'] = {'success': [], 'errors': []}
+            c['mismatches'] = []
+
+        page_contracts = []
+        for rt in frontend.get('routes', []):
+            cidxs = rt.pop('callIndices', [])
+            eps = []
+            for ci in cidxs:
+                if 0 <= ci < len(api_calls):
+                    assigned_idxs.add(ci)
+                    c = api_calls[ci]
+                    eps.append({
+                        'method': c['method'],
+                        'fePath': c['path'],
+                        'backendUrl': None,
+                        'backendModule': None,
+                        'backendFile': '',
+                        'backendAuth': False,
+                        'backendPermission': None,
+                        'feFile': c.get('file'),
+                        'symbol': c.get('symbol'),
+                        'linkStatus': 'external',
+                        'pathParams': c['pathParams'],
+                        'queryParams': c['queryParamsDetail'],
+                        'requestBody': c['requestBody'],
+                        'responseSchema': c['responseSchema'],
+                        'statusCodes': c['statusCodes'],
+                        'mismatches': [],
+                    })
+            page_contracts.append({
+                'name': rt.get('component', 'Page'),
+                'path': rt.get('path', '/'),
+                'framework': rt.get('framework', 'UI'),
+                'file': rt.get('componentFile') or rt.get('file', ''),
+                'guards': list(rt.get('guards', [])),
+                'lazy': bool(rt.get('lazy')),
+                'status': 'external' if eps else 'static',
+                'endpoints': eps,
+            })
+
+        unassigned = [
+            {
+                'method': c['method'],
+                'fePath': c['path'],
+                'caller': c.get('caller', ''),
+                'backendUrl': None,
+                'backendModule': None,
+                'backendFile': '',
+                'backendAuth': False,
+                'backendPermission': None,
+                'feFile': c.get('file'),
+                'symbol': c.get('symbol'),
+                'linkStatus': 'external',
+                'pathParams': c['pathParams'],
+                'queryParams': c['queryParamsDetail'],
+                'requestBody': c['requestBody'],
+                'responseSchema': c['responseSchema'],
+                'statusCodes': c['statusCodes'],
+                'mismatches': [],
+            }
+            for idx, c in enumerate(api_calls) if idx not in assigned_idxs
+        ]
+        frontend['pageContracts'] = page_contracts
+        frontend['unassignedCalls'] = unassigned
+        frontend['brokenApiCalls'] = []
         return
 
     # Index backend endpoints by (METHOD, normalized_path) and prefix-stripped fallback
@@ -4912,7 +4974,8 @@ def _system_endpoints(fw, java_info=None):
     return [{"method": "GET", "path": "/health", "auth": False, "description": "Health check endpoint"}]
 
 
-def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=False, write_file=True):
+def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=False, write_file=True,
+                      backend_spec=None, backend_root=None):
     """Scan the codebase and generate architecture.json automatically.
 
     placeholder_sql=True restores the legacy per-endpoint SQL placeholders for
@@ -5116,7 +5179,68 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
     schemas = _scan_schemas(root, fw)
     realtime_rpc = _scan_realtime_and_rpc(root)
     frontend = _scan_frontend(root)
-    _link_frontend_to_backend(frontend, modules, permissions, root=root, fw=fw, schemas=schemas)
+
+    # Cross-repo linking (--backend-spec <architecture.json> or --backend-root <dir>)
+    linked_backend_meta = None
+    link_root, link_fw = root, fw
+    if backend_spec and os.path.isfile(backend_spec):
+        be_data = json.load(open(backend_spec, encoding='utf-8'))
+        modules = copy.deepcopy(be_data.get('modules') or [])
+        permissions = copy.deepcopy(be_data.get('permissions') or permissions)
+        be_schemas = ((be_data.get('swaggerSchemas') or {}).get('schemas') or [])
+        if be_schemas:
+            existing_snames = {s.get('name') for s in schemas if isinstance(s, dict)}
+            for bs in be_schemas:
+                if isinstance(bs, dict) and bs.get('name') not in existing_snames:
+                    schemas.append(bs)
+                    existing_snames.add(bs.get('name'))
+        total_ep = sum(len(m.get('endpoints', [])) for m in modules)
+        total_ep_str = f"{total_ep}/{total_ep}"
+        # Try deriving backend repo root from <backend>/docs/architecture/architecture.json for deeper contract inspection
+        spec_abs = os.path.abspath(backend_spec)
+        cand_be_root = os.path.dirname(os.path.dirname(os.path.dirname(spec_abs)))
+        be_fw_raw = str(((be_data.get('meta') or {}).get('techStack') or {}).get('framework', '')).lower()
+        link_fw = ('fastapi' if 'fastapi' in be_fw_raw else 'laravel' if 'laravel' in be_fw_raw
+                   else 'nestjs' if 'nest' in be_fw_raw else 'express' if 'express' in be_fw_raw
+                   else 'django' if 'django' in be_fw_raw else 'flask' if 'flask' in be_fw_raw
+                   else 'go' if 'go' in be_fw_raw else fw)
+        link_root = cand_be_root if os.path.isdir(cand_be_root) and cand_be_root != os.path.abspath(root) else None
+        linked_backend_meta = {'mode': 'backend-spec', 'path': spec_abs.replace('\\', '/'), 'endpoints': total_ep}
+        if not sql_queries and be_data.get('sqlQueries'):
+            sql_queries = copy.deepcopy(be_data['sqlQueries'])
+        if not messaging.get('listeners') and not messaging.get('producers') and be_data.get('messaging'):
+            messaging = copy.deepcopy(be_data['messaging'])
+        print(f"[arch-wiki] Linked external Backend spec: {spec_abs} ({len(modules)} module(s), {total_ep} endpoint(s))")
+    elif backend_root and os.path.isdir(backend_root):
+        be_abs = os.path.abspath(backend_root)
+        be_data = init_architecture(be_abs, placeholder_sql=placeholder_sql, skip_overrides=skip_overrides, write_file=False)
+        modules = copy.deepcopy(be_data.get('modules') or [])
+        permissions = copy.deepcopy(be_data.get('permissions') or permissions)
+        be_schemas = ((be_data.get('swaggerSchemas') or {}).get('schemas') or [])
+        if be_schemas:
+            existing_snames = {s.get('name') for s in schemas if isinstance(s, dict)}
+            for bs in be_schemas:
+                if isinstance(bs, dict) and bs.get('name') not in existing_snames:
+                    schemas.append(bs)
+                    existing_snames.add(bs.get('name'))
+        total_ep = sum(len(m.get('endpoints', [])) for m in modules)
+        total_ep_str = f"{total_ep}/{total_ep}"
+        be_fw_raw = str(((be_data.get('meta') or {}).get('techStack') or {}).get('framework', '')).lower()
+        link_fw = ('fastapi' if 'fastapi' in be_fw_raw else 'laravel' if 'laravel' in be_fw_raw
+                   else 'nestjs' if 'nest' in be_fw_raw else 'express' if 'express' in be_fw_raw
+                   else 'django' if 'django' in be_fw_raw else 'flask' if 'flask' in be_fw_raw
+                   else 'go' if 'go' in be_fw_raw else _detect_fw(be_abs))
+        link_root = be_abs
+        linked_backend_meta = {'mode': 'backend-root', 'path': be_abs.replace('\\', '/'), 'endpoints': total_ep}
+        if not sql_queries and be_data.get('sqlQueries'):
+            sql_queries = copy.deepcopy(be_data['sqlQueries'])
+        if not messaging.get('listeners') and not messaging.get('producers') and be_data.get('messaging'):
+            messaging = copy.deepcopy(be_data['messaging'])
+        print(f"[arch-wiki] Linked external Backend repo: {be_abs} ({len(modules)} module(s), {total_ep} endpoint(s))")
+
+    _link_frontend_to_backend(frontend, modules, permissions, root=link_root, fw=link_fw, schemas=schemas)
+    if linked_backend_meta:
+        sys_diag = _build_sys_diagram(modules, infrastructure)
 
     scaffold = {
         "meta": {
@@ -5129,7 +5253,8 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
                 "framework": fw_info['framework'],
                 "database": db_name,
                 "auth": "JWT / Bearer Token"
-            }
+            },
+            **({"linkedBackend": linked_backend_meta} if linked_backend_meta else {})
         },
         "prerequisites": prerequisites,
         "workspaces": workspaces,
@@ -5172,7 +5297,8 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
     return scaffold
 
 
-def check_architecture(target_root=None, placeholder_sql=False, skip_overrides=False):
+def check_architecture(target_root=None, placeholder_sql=False, skip_overrides=False,
+                       backend_spec=None, backend_root=None):
     """CI Drift Gate (--check): compare in-memory scan against committed docs/architecture/architecture.json.
 
     Returns (ok: bool, diffs: list[str]). Never modifies files on disk.
@@ -5184,7 +5310,8 @@ def check_architecture(target_root=None, placeholder_sql=False, skip_overrides=F
         return False, [f"Missing {os.path.relpath(json_path, root).replace(os.sep, '/')} — run with --init first"]
 
     existing = json.load(open(json_path, encoding='utf-8'))
-    fresh = init_architecture(root, placeholder_sql=placeholder_sql, skip_overrides=skip_overrides, write_file=False)
+    fresh = init_architecture(root, placeholder_sql=placeholder_sql, skip_overrides=skip_overrides,
+                              write_file=False, backend_spec=backend_spec, backend_root=backend_root)
     diffs = []
 
     def _ep_set(d):
@@ -5227,7 +5354,8 @@ def check_architecture(target_root=None, placeholder_sql=False, skip_overrides=F
     return (len(diffs) == 0), diffs
 
 
-def sync_architecture(target_root=None, placeholder_sql=False, skip_overrides=False):
+def sync_architecture(target_root=None, placeholder_sql=False, skip_overrides=False,
+                      backend_spec=None, backend_root=None):
     """Non-destructive Smart Sync (--sync): re-scans codebase and preserves AI/human enrichments
     in existing docs/architecture/architecture.json (custom descriptions, linked SQL endpoints,
     custom adminPages, and manually added Swagger schemas)."""
@@ -5235,10 +5363,12 @@ def sync_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
     arch_dir = os.path.join(root, 'docs', 'architecture') if os.path.basename(root) != 'architecture' else root
     json_path = os.path.join(arch_dir, 'architecture.json')
     if not os.path.isfile(json_path):
-        return init_architecture(root, placeholder_sql=placeholder_sql, skip_overrides=skip_overrides, write_file=True)
+        return init_architecture(root, placeholder_sql=placeholder_sql, skip_overrides=skip_overrides,
+                                 write_file=True, backend_spec=backend_spec, backend_root=backend_root)
 
     existing = json.load(open(json_path, encoding='utf-8'))
-    fresh = init_architecture(root, placeholder_sql=placeholder_sql, skip_overrides=skip_overrides, write_file=False)
+    fresh = init_architecture(root, placeholder_sql=placeholder_sql, skip_overrides=skip_overrides,
+                              write_file=False, backend_spec=backend_spec, backend_root=backend_root)
 
     # 1. Preserve custom meta.description if user/AI enriched it
     old_meta_desc = (existing.get('meta') or {}).get('description', '')
@@ -7058,6 +7188,7 @@ def generate_html(data, target_dir=None):
         .fe-card:hover {{ border-color:rgba(88,166,255,0.5); }}
         .fe-card.status-broken {{ border-color:rgba(248,81,73,0.65); }}
         .fe-card.status-mismatch {{ border-color:rgba(210,153,34,0.65); }}
+        .fe-card.status-external {{ border-color:rgba(88,166,255,0.45); }}
         .fe-card-head {{ padding:14px 16px; background:var(--bg3); border-bottom:1px solid var(--border); display:flex; flex-direction:column; gap:6px; }}
         .fe-card-title-row {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
         .fe-page-title {{ font-size:15px; font-weight:700; color:var(--text); }}
@@ -7067,6 +7198,7 @@ def generate_html(data, target_dir=None):
         .fe-call-row.row-broken {{ border-left:3px solid var(--red); }}
         .fe-call-row.row-mismatch {{ border-left:3px solid var(--yellow); }}
         .fe-call-row.row-linked {{ border-left:3px solid var(--green); }}
+        .fe-call-row.row-external {{ border-left:3px solid var(--accent); }}
         .fe-flow {{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-family:var(--font-code); font-size:12px; }}
         .fe-arrow {{ color:var(--muted); font-weight:700; }}
         .fe-url {{ color:var(--text); word-break:break-all; }}
@@ -7083,6 +7215,7 @@ def generate_html(data, target_dir=None):
         .fe-sb-linked {{ background:rgba(63,185,80,0.16); color:var(--green); }}
         .fe-sb-mismatch {{ background:rgba(210,153,34,0.18); color:var(--yellow); }}
         .fe-sb-broken {{ background:rgba(248,81,73,0.18); color:var(--red); }}
+        .fe-sb-external {{ background:rgba(88,166,255,0.16); color:var(--accent); }}
         .fe-sb-static {{ background:rgba(139,148,158,0.16); color:var(--muted); }}
         .fe-files {{ font-size:10.5px; color:var(--muted); font-family:var(--font-code); word-break:break-all; }}
         .fe-toggle-btn {{ background:transparent; border:1px dashed var(--border); color:var(--muted); padding:6px 10px; border-radius:6px; font-size:12px; cursor:pointer; width:100%; }}
@@ -8334,7 +8467,7 @@ flowchart TD
     }}
     function feCallRowHtml(ep, feRoutePath) {{
         var st = ep.linkStatus || 'unlinked';
-        var rowCls = st === 'broken' ? 'row-broken' : (st === 'mismatch' ? 'row-mismatch' : (st === 'linked' ? 'row-linked' : ''));
+        var rowCls = st === 'broken' ? 'row-broken' : (st === 'mismatch' ? 'row-mismatch' : (st === 'linked' ? 'row-linked' : (st === 'external' ? 'row-external' : '')));
         var m = (ep.method || 'GET').toUpperCase();
         var beUrl = ep.backendUrl;
         var ppFe = (ep.pathParams && ep.pathParams.fe) || [];
@@ -8368,7 +8501,7 @@ flowchart TD
         var feSide = feRoutePath ? escHtml(feRoutePath) + ' → ' + escHtml(ep.fePath || '') : escHtml(ep.fePath || '');
         var beSide = beUrl
             ? '<span class="fe-be-url">' + escHtml(beUrl) + '</span>'
-            : '<span class="fe-be-missing">' + (st === 'broken' ? 'MISSING IN BACKEND' : 'unmatched') + '</span>';
+            : '<span class="' + (st === 'broken' ? 'fe-be-missing' : '') + '" style="' + (st === 'external' ? 'color:var(--accent);font-weight:600;' : '') + '">' + (st === 'broken' ? 'MISSING IN BACKEND' : (st === 'external' ? 'External Backend API (link with --backend-spec)' : 'unmatched')) + '</span>';
         return '<div class="fe-call-row ' + rowCls + '">' +
             '<div class="fe-flow">' +
                 '<span class="fe-url">' + feSide + '</span>' +
@@ -8387,8 +8520,8 @@ flowchart TD
     }}
     function fePageCardHtml(pg, idx) {{
         var st = pg.status || 'static';
-        var stLabel = st === 'broken' ? 'Broken' : (st === 'mismatch' ? 'Mismatch' : (st === 'linked' ? 'Synced' : 'Static UI'));
-        var sbCls = st === 'broken' ? 'fe-sb-broken' : (st === 'mismatch' ? 'fe-sb-mismatch' : (st === 'linked' ? 'fe-sb-linked' : 'fe-sb-static'));
+        var stLabel = st === 'broken' ? 'Broken' : (st === 'mismatch' ? 'Mismatch' : (st === 'linked' ? 'Synced' : (st === 'external' ? 'External API' : 'Static UI')));
+        var sbCls = st === 'broken' ? 'fe-sb-broken' : (st === 'mismatch' ? 'fe-sb-mismatch' : (st === 'linked' ? 'fe-sb-linked' : (st === 'external' ? 'fe-sb-external' : 'fe-sb-static')));
         var guards = (pg.guards || []).map(function(g) {{ return '<span class="tag tp">🔒 ' + escHtml(g) + '</span>'; }}).join('');
         var lazy = pg.lazy ? '<span class="tag">lazy</span>' : '';
         var eps = pg.endpoints || [];
@@ -8666,15 +8799,37 @@ flowchart TD
     print(f"Successfully generated architecture.html at {out_path}")
 
 if __name__ == '__main__':
+    def _opt_value(argv, flag):
+        for i, a in enumerate(argv):
+            if a == flag and i + 1 < len(argv):
+                return argv[i + 1]
+            if a.startswith(flag + '='):
+                return a.split('=', 1)[1]
+        return None
+
+    backend_spec = _opt_value(sys.argv[1:], '--backend-spec')
+    backend_root = _opt_value(sys.argv[1:], '--backend-root')
+    skip_next = False
     target_path = None
     for arg in sys.argv[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ('--backend-spec', '--backend-root'):
+            skip_next = True
+            continue
         if not arg.startswith('--') and os.path.exists(arg):
             target_path = os.path.abspath(arg)
             break
-    
+
+    if backend_spec:
+        backend_spec = os.path.abspath(backend_spec)
+    if backend_root:
+        backend_root = os.path.abspath(backend_root)
+
     if not target_path:
         target_path = os.getcwd()
-    
+
     arch_dir = os.path.join(target_path, 'docs', 'architecture') if os.path.basename(target_path) != 'architecture' else target_path
     os.makedirs(arch_dir, exist_ok=True)
     json_path = os.path.join(arch_dir, 'architecture.json')
@@ -8682,7 +8837,8 @@ if __name__ == '__main__':
 
     if '--check' in sys.argv:
         ok, diffs = check_architecture(target_path, placeholder_sql='--placeholder-sql' in sys.argv,
-                                       skip_overrides='--skip-overrides' in sys.argv)
+                                       skip_overrides='--skip-overrides' in sys.argv,
+                                       backend_spec=backend_spec, backend_root=backend_root)
         if ok:
             print("[arch-wiki] CHECK PASS — architecture.json is in sync with codebase.")
             sys.exit(0)
@@ -8695,14 +8851,16 @@ if __name__ == '__main__':
     if '--sync' in sys.argv and has_json:
         print(f"[arch-wiki] Smart-syncing codebase changes with architecture.json at {json_path}...")
         data = sync_architecture(target_path, placeholder_sql='--placeholder-sql' in sys.argv,
-                                 skip_overrides='--skip-overrides' in sys.argv)
+                                 skip_overrides='--skip-overrides' in sys.argv,
+                                 backend_spec=backend_spec, backend_root=backend_root)
     elif '--init' in sys.argv or '--rescan' in sys.argv or '--sync' in sys.argv or not has_json:
         if has_json:
             print(f"[arch-wiki] Re-initializing architecture.json at {json_path}...")
         else:
             print(f"[arch-wiki] Initializing fresh architecture manifest at {json_path}...")
         data = init_architecture(target_path, placeholder_sql='--placeholder-sql' in sys.argv,
-                                 skip_overrides='--skip-overrides' in sys.argv)
+                                 skip_overrides='--skip-overrides' in sys.argv,
+                                 backend_spec=backend_spec, backend_root=backend_root)
     else:
         data = load_architecture(json_path)
 
