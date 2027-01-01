@@ -51,6 +51,27 @@ Beyond serving as an interactive dashboard, `architecture.json` acts as a **mach
 
 ---
 
+## Supported Languages & Frameworks (12 Frameworks across 7 Languages)
+
+`arch-wiki`'s zero-dependency codebase scanner (`templates/build_html.py`) automatically detects and scans:
+
+| Language | Frameworks | Route, Auth & Metadata Coverage |
+| :--- | :--- | :--- |
+| **JavaScript / TypeScript** | **Express.js**, **NestJS**, **Fastify** | CommonJS & ESM nested routers, `router.route()` chains, inline `require()`, `@swagger`/`@openapi` JSDoc summaries, NestJS `@Controller`/`@UseGuards`/`@Roles`/`@Public`/`@ApiOperation`, Fastify `.register(..., { prefix })`, JS vs TS & `yarn`/`pnpm`/`npm` detection, DB-aware `dataFlow` (MongoDB/Mongoose vs SQL ORMs) |
+| **Python** | **FastAPI**, **Django / DRF**, **Flask** | FastAPI `APIRouter`/`include_router`, per-route `Depends`/`Security` auth & `summary=`, `#` comment stripping; Django `urls.py` (`path`, `re_path`, DRF `router.register`); Flask `Blueprint(url_prefix=...)` & `@bp.route`/`@bp.get\|post\|...` |
+| **Java / Kotlin** | **Spring Boot** (Maven, Gradle Groovy & Kotlin DSL) | Multi-module monorepos, cross-file static constants, SpEL `@PreAuthorize` object-level permissions, real `@Query`/`@NativeQuery`/CTE SQL extraction, Kafka/RabbitMQ/JMS/SQS messaging, Springdoc 3.1.0 & Actuator |
+| **Go** | **Gin / Echo / Fiber** | `go.mod` detection, nested `r.Group(...)` router prefixes, HTTP handlers & auth middleware |
+| **C# (.NET)** | **ASP.NET Core** | `*.csproj`/`*.sln` detection, `[ApiController]`/`[Route]`/`[Http*]`/`[Authorize(Roles=...)]`/`[AllowAnonymous]` & Minimal APIs (`MapGet`/`MapPost`/...) |
+| **PHP** | **Laravel** | `composer.json` detection, `routes/api.php` & `routes/web.php`, `Route::prefix()->middleware()->group()`, `Route::apiResource()`, `auth:sanctum` & `can:`/`role:` permissions |
+| **Ruby** | **Ruby on Rails** | `Gemfile` detection, `config/routes.rb`, nested `namespace`/`scope`, `resources` (including `only:`), and explicit HTTP verbs |
+| **Rust** | **Axum / Actix-web** | `Cargo.toml` detection, Axum `.route(..., get().post())` chains & Actix-web `#[get]`/`#[post]` attributes + `web::scope(...)` |
+
+> **Built-in Hygiene & Multi-Language Verification:**
+> - Automatically excludes `node_modules/`, `dist/`, `build/`, `target/`, `vendor/`, `tests/`, `*.test.*`, `*.spec.*`, and nested `arch-wiki/` folders to prevent self-ingestion or test-file pollution.
+> - Verified by **100 automated `pytest` tests** across all supported languages (`pytest -v`).
+
+---
+
 ## Project Structure
 
 ```

@@ -254,7 +254,7 @@ def _detect_fw(root):
 
     for r, _, fls in os.walk(root):
         norm_r = r.replace('\\', '/')
-        if any(x in norm_r for x in ['/__pycache__/', '/venv/', '/.git/', '/node_modules/']): continue
+        if any(x in norm_r for x in ['/__pycache__/', '/venv/', '/.git/', '/node_modules/', '/arch-wiki/']): continue
         for f in fls:
             if f.endswith('.py'):
                 try:
@@ -263,6 +263,52 @@ def _detect_fw(root):
                     if 'django' in txt: return 'django'
                     if 'flask' in txt: return 'flask'
                 except: pass
+
+    # Go (go.mod)
+    for sub in ['', 'backend', 'api', 'server', 'cmd']:
+        gomod = os.path.join(root, sub, 'go.mod') if sub else os.path.join(root, 'go.mod')
+        if os.path.isfile(gomod):
+            return 'go'
+
+    # .NET / ASP.NET Core (*.csproj / *.sln)
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('bin', 'obj', 'node_modules', '.git', 'arch-wiki')]
+        depth = os.path.relpath(r, root).count(os.sep)
+        if any(f.endswith(('.csproj', '.sln')) for f in fls):
+            return 'dotnet'
+        if depth >= 2:
+            dirs[:] = []
+
+    # PHP / Laravel (composer.json or routes/api.php)
+    for sub in ['', 'backend', 'api', 'server', 'app']:
+        base = os.path.join(root, sub) if sub else root
+        comp = os.path.join(base, 'composer.json')
+        if os.path.isfile(comp):
+            txt = _read(comp).lower()
+            if 'laravel/framework' in txt or os.path.isfile(os.path.join(base, 'routes', 'api.php')):
+                return 'laravel'
+        elif os.path.isfile(os.path.join(base, 'routes', 'api.php')):
+            return 'laravel'
+
+    # Ruby / Rails (Gemfile or config/routes.rb)
+    for sub in ['', 'backend', 'api', 'server', 'app']:
+        base = os.path.join(root, sub) if sub else root
+        gem = os.path.join(base, 'Gemfile')
+        if os.path.isfile(gem):
+            txt = _read(gem).lower()
+            if 'rails' in txt or os.path.isfile(os.path.join(base, 'config', 'routes.rb')):
+                return 'rails'
+        elif os.path.isfile(os.path.join(base, 'config', 'routes.rb')):
+            return 'rails'
+
+    # Rust (Cargo.toml with axum / actix-web / rocket)
+    for sub in ['', 'backend', 'api', 'server']:
+        cargo = os.path.join(root, sub, 'Cargo.toml') if sub else os.path.join(root, 'Cargo.toml')
+        if os.path.isfile(cargo):
+            txt = _read(cargo).lower()
+            if any(k in txt for k in ('axum', 'actix-web', 'actix_web', 'rocket')):
+                return 'rust'
+
     return 'unknown'
 
 try:
@@ -574,12 +620,186 @@ def _infer_desc(method, path, mod):
            ('PATCH',True):f"Patch {mod.lower()} by ID",('DELETE',True):f"Delete {mod.lower()} by ID"}
     return tpl.get((method, has_id), f"{method} {path}")
 
+def _js_strip_comments(txt):
+    """Blank out JS/TS line (//) and block (/* */) comments while preserving strings and newlines."""
+    n = len(txt)
+    out = list(txt)
+    i = 0
+    while i < n:
+        c = txt[i]
+        nxt = txt[i + 1] if i + 1 < n else ''
+        if c in ('"', "'", '`'):
+            quote = c
+            i += 1
+            while i < n:
+                if txt[i] == '\\':
+                    i += 2
+                    continue
+                if txt[i] == quote:
+                    i += 1
+                    break
+                i += 1
+        elif c == '/' and nxt == '/':
+            j = txt.find('\n', i)
+            j = n if j < 0 else j
+            for k in range(i, j):
+                out[k] = ' '
+            i = j
+        elif c == '/' and nxt == '*':
+            j = txt.find('*/', i + 2)
+            j = n if j < 0 else j + 2
+            for k in range(i, j):
+                if out[k] != '\n':
+                    out[k] = ' '
+            i = j
+        else:
+            i += 1
+    return ''.join(out)
+
+def _js_balanced_parens(code, open_idx):
+    """Return index just past the ')' matching code[open_idx], skipping JS string literals."""
+    n = len(code)
+    depth = 0
+    i = open_idx
+    while i < n:
+        c = code[i]
+        if c in ('"', "'", '`'):
+            quote = c
+            i += 1
+            while i < n:
+                if code[i] == '\\':
+                    i += 2
+                    continue
+                if code[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c == '(':
+            depth += 1
+        elif c == ')':
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+def _resolve_js_module(from_file, spec):
+    """Resolve a relative JS/TS import/require specifier to an existing file path, or None."""
+    if not spec or not spec.startswith('.'):
+        return None
+    base_dir = os.path.dirname(os.path.abspath(from_file))
+    raw = os.path.normpath(os.path.join(base_dir, spec))
+    candidates = [raw]
+    # TypeScript ESM often imports './foo.js' when the source file is './foo.ts'
+    if raw.endswith('.js'):
+        candidates.append(raw[:-3] + '.ts')
+    elif raw.endswith('.mjs'):
+        candidates.append(raw[:-4] + '.mts')
+    elif raw.endswith('.cjs'):
+        candidates.append(raw[:-4] + '.cts')
+    for ext in ('.ts', '.js', '.mjs', '.cjs'):
+        candidates.append(raw + ext)
+    for idx in ('index.ts', 'index.js', 'index.mjs', 'index.cjs'):
+        candidates.append(os.path.join(raw, idx))
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return os.path.normpath(cand)
+    return None
+
+def _parse_js_swagger_summaries(txt):
+    """Extract {(METHOD, norm_path): summary} from @swagger / @openapi JSDoc blocks."""
+    summaries = {}
+    for blk in re.findall(r'/\*\*[\s\S]*?@(?:swagger|openapi)[\s\S]*?\*/', txt):
+        lines = []
+        for ln in blk.splitlines():
+            ln = re.sub(r'^\s*/?\*+\s?', '', ln)
+            ln = re.sub(r'\*/\s*$', '', ln)
+            lines.append(ln)
+        cur_path = None
+        cur_method = None
+        for ln in lines:
+            pm = re.match(r'^(/[^\s:]+):\s*$', ln.strip())
+            if pm:
+                cur_path = pm.group(1)
+                cur_method = None
+                continue
+            mm = re.match(r'^\s+(get|post|put|patch|delete|options|head):\s*$', ln, re.IGNORECASE)
+            if mm and cur_path:
+                cur_method = mm.group(1).upper()
+                continue
+            sm = re.match(r'^\s+summary:\s*(.+)$', ln)
+            if sm and cur_path and cur_method:
+                summary = sm.group(1).strip().strip('"\'')
+                if summary:
+                    norm = re.sub(r'\{[^}]+\}|:[^/]+', ':param', cur_path).rstrip('/') or '/'
+                    summaries[(cur_method, norm)] = summary
+    return summaries
+
+def _js_language(root):
+    """Detect whether a Node.js project uses TypeScript or JavaScript."""
+    for sub in ['', 'backend', 'api', 'server', 'app', 'apps/api', 'apps/server', 'apps/backend']:
+        base = os.path.join(root, sub) if sub else root
+        if os.path.isfile(os.path.join(base, 'tsconfig.json')):
+            return 'TypeScript'
+        pkg = os.path.join(base, 'package.json')
+        if os.path.isfile(pkg):
+            try:
+                d = json.load(open(pkg, encoding='utf-8'))
+                deps = {}
+                deps.update(d.get('dependencies', {}))
+                deps.update(d.get('devDependencies', {}))
+                if 'typescript' in deps:
+                    return 'TypeScript'
+            except Exception:
+                pass
+    for sub in ['src', 'backend/src', 'api/src', 'apps/api/src']:
+        sdir = os.path.join(root, sub)
+        if not os.path.isdir(sdir):
+            continue
+        for r, dirs, fls in os.walk(sdir):
+            dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git')]
+            if any(f.endswith('.ts') and not f.endswith('.d.ts') for f in fls):
+                return 'TypeScript'
+    return 'JavaScript'
+
+def _express_extract_auth_perm(rest, global_auth, g_roles):
+    """Extract (auth: bool, permission: str|None) from Express route middleware arguments."""
+    has_auth_mw = bool(
+        re.search(r'\b(?:authenticateJWT|authenticate|authMiddleware|requireAuth|isAuthenticated|verifyToken|protect)\b', rest)
+        or re.search(r'\bauth\s*\(', rest)
+        or re.search(r'\bpassport\.authenticate\s*\(', rest)
+    )
+    perm_list = []
+    for rm in re.finditer(r'\b(?:authorizeRoles|authorize|requireRole|requirePermission|checkPermission|hasRole|auth)\s*\(([^)]*)\)', rest):
+        inner = rm.group(1).strip()
+        if not inner:
+            continue
+        lits = re.findall(r"['\"]([^'\"]+)['\"]", inner)
+        if lits:
+            for x in lits:
+                if x and x not in perm_list:
+                    perm_list.append(x)
+        elif rm.group(0).split('(')[0].strip() != 'auth':
+            cleaned = inner.replace('[', '').replace(']', '').replace("'", '').replace('"', '').strip()
+            for x in cleaned.split(','):
+                xc = x.strip()
+                if xc and xc not in perm_list:
+                    perm_list.append(xc)
+    if perm_list:
+        perm = ' | '.join(perm_list)
+        auth = True
+    else:
+        perm = ' | '.join(g_roles) if g_roles else None
+        auth = bool(global_auth or has_auth_mw or perm)
+    return auth, perm
+
 def _scan_express(root):
     src_dirs = []
     for sub in ['', 'backend', 'api', 'server', 'app', 'apps/api', 'apps/server', 'apps/backend']:
         c = os.path.join(root, sub, 'src') if sub else os.path.join(root, 'src')
         if os.path.isdir(c): src_dirs.append(c)
-        c2 = os.path.join(root, sub) if sub else None
+        c2 = os.path.join(root, sub) if sub else root
         if c2 and os.path.isdir(os.path.join(c2, 'routes')): src_dirs.append(c2)
     apps_dir = os.path.join(root, 'apps')
     if os.path.isdir(apps_dir):
@@ -591,127 +811,423 @@ def _scan_express(root):
     src_dirs = sorted(set(src_dirs))
     if not src_dirs: return []
 
-    # Map variable names to base paths from app.ts / app.js / main.ts
-    # e.g. import authRoutes from './routes/auth.routes.js' + app.use('/api/v1/auth', authRoutes)
-    base_paths = {}  # filename_key -> base_path
-    var_to_file = {} # var_name -> filename_key
+    # Build mount graph across entrypoints and nested router index files (ES modules + CommonJS)
+    base_paths = {}      # filename_key -> base_path (fallback)
+    file_base_paths = {} # normpath(route_file) -> full mounted base_path
+    mounts = {}          # normpath(parent_file) -> [(prefix, normpath(child_file))]
 
+    def _parse_mounts(fp):
+        norm_fp = os.path.normpath(os.path.abspath(fp))
+        if norm_fp in mounts:
+            return
+        mounts[norm_fp] = []
+        txt = _js_strip_comments(_read(norm_fp))
+        var_to_resolved = {}
+        var_to_key = {}
+
+        # ES imports: import authRoutes from './routes/auth.routes.js'
+        for m in re.finditer(r"import\s+(\w+)\s+from\s+['\"]([^'\"]+)['\"]", txt):
+            var_name, spec = m.group(1), m.group(2)
+            resolved = _resolve_js_module(norm_fp, spec)
+            if resolved:
+                var_to_resolved[var_name] = resolved
+            file_key = re.sub(r'\.(routes?|router)$', '', os.path.basename(spec).replace('.js', '').replace('.ts', ''))
+            var_to_key[var_name] = file_key
+
+        # CommonJS requires: const authRoute = require('./auth.route')
+        for m in re.finditer(r"(?:const|let|var)\s+(\w+)\s*=\s*require\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", txt):
+            var_name, spec = m.group(1), m.group(2)
+            resolved = _resolve_js_module(norm_fp, spec)
+            if resolved:
+                var_to_resolved[var_name] = resolved
+            file_key = re.sub(r'\.(routes?|router)$', '', os.path.basename(spec).replace('.js', '').replace('.ts', ''))
+            var_to_key[var_name] = file_key
+
+        # Direct mounts: app.use('/v1', routes) or router.use('/auth', authRoute) or inline require(...)
+        for m in re.finditer(r"\b(?:app|router)\s*\.\s*use\s*\(", txt):
+            close_idx = _js_balanced_parens(txt, m.end() - 1)
+            inner = txt[m.end():close_idx - 1]
+            pm = re.match(r"\s*['\"]([^'\"]+)['\"]\s*,([\s\S]*)", inner)
+            if not pm:
+                continue
+            bpath = pm.group(1).rstrip('/')
+            rest = pm.group(2)
+            req_m = re.search(r"require\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", rest)
+            if req_m:
+                resolved = _resolve_js_module(norm_fp, req_m.group(1))
+                if resolved:
+                    mounts[norm_fp].append((bpath, resolved))
+                continue
+            matched_var = False
+            for tok in re.findall(r'\b([A-Za-z_$]\w*)\b', rest):
+                if tok in var_to_resolved:
+                    mounts[norm_fp].append((bpath, var_to_resolved[tok]))
+                    matched_var = True
+                if tok in var_to_key:
+                    base_paths.setdefault(var_to_key[tok].lower(), bpath)
+            if not matched_var:
+                last_tok = re.findall(r'\b([A-Za-z_$]\w*)\b', rest)
+                if last_tok:
+                    file_key = re.sub(r'(?:Routes?|Router)$', '', last_tok[-1]).lower()
+                    if file_key:
+                        base_paths.setdefault(file_key, bpath)
+
+        # Array-of-route-objects pattern: { path: '/auth', route: authRoute }
+        for m in re.finditer(r"\{\s*path\s*:\s*['\"]([^'\"]+)['\"]\s*,\s*(?:route|router|handler)\s*:\s*(\w+)\s*,?\s*\}", txt):
+            bpath, var_name = m.group(1).rstrip('/'), m.group(2)
+            if var_name in var_to_resolved:
+                mounts[norm_fp].append((bpath, var_to_resolved[var_name]))
+            if var_name in var_to_key:
+                base_paths.setdefault(var_to_key[var_name].lower(), bpath)
+        for m in re.finditer(r"\{\s*(?:route|router|handler)\s*:\s*(\w+)\s*,\s*path\s*:\s*['\"]([^'\"]+)['\"]\s*,?\s*\}", txt):
+            var_name, bpath = m.group(1), m.group(2).rstrip('/')
+            if var_name in var_to_resolved:
+                mounts[norm_fp].append((bpath, var_to_resolved[var_name]))
+            if var_name in var_to_key:
+                base_paths.setdefault(var_to_key[var_name].lower(), bpath)
+
+    entry_files = []
     for src in src_dirs:
-        for fn in ['app.ts', 'app.js', 'index.ts', 'index.js', 'main.ts', 'main.js', 'server.ts', 'server.js']:
+        for fn in ['app.ts', 'app.js', 'server.ts', 'server.js', 'main.ts', 'main.js', 'index.ts', 'index.js']:
             fp = os.path.join(src, fn)
-            if not os.path.isfile(fp): continue
-            txt = open(fp, encoding='utf-8', errors='ignore').read()
+            if os.path.isfile(fp):
+                norm_fp = os.path.normpath(os.path.abspath(fp))
+                entry_files.append(norm_fp)
+                _parse_mounts(norm_fp)
 
-            # Find imports: import authRoutes from './routes/auth.routes.js';
-            for m in re.finditer(r"import\s+(\w+)\s+from\s+['\"]([^'\"]+)['\"]", txt):
-                var_name, import_path = m.group(1), m.group(2)
-                file_key = os.path.basename(import_path).replace('.js','').replace('.ts','').replace('.routes','')
-                var_to_file[var_name] = file_key
+    # BFS through the mount graph to compose nested prefixes (e.g. /v1 + /auth -> /v1/auth)
+    queue = [(ef, '') for ef in entry_files]
+    visited = set()
+    while queue:
+        cur_file, cur_prefix = queue.pop(0)
+        if (cur_file, cur_prefix) in visited:
+            continue
+        visited.add((cur_file, cur_prefix))
+        _parse_mounts(cur_file)
+        for seg, child in mounts.get(cur_file, []):
+            combined = _join_path(cur_prefix, seg)
+            file_base_paths.setdefault(child, combined)
+            queue.append((child, combined))
 
-            # Find app.use('/api/v1/auth', authRoutes)
-            for m in re.finditer(r"app\.use\(['\"]([^'\"]+)['\"]\s*,\s*(\w+)\)", txt):
-                bpath, var_name = m.group(1).rstrip('/'), m.group(2)
-                if var_name in var_to_file:
-                    base_paths[var_to_file[var_name]] = bpath
-                else:
-                    file_key = var_name.replace('Routes','').replace('Router','').lower()
-                    base_paths[file_key] = bpath
-
-    # Walk directory to collect all route files (exclude dist, build, node_modules)
+    # Walk directory to collect all route files (exclude dist, build, node_modules, tests)
     route_files = []
     for src in src_dirs:
-        for r, _, files in os.walk(src):
+        for r, dirs, files in os.walk(src):
+            dirs[:] = [d for d in dirs if d not in ('dist', 'build', 'node_modules', '.git', 'test', 'tests', '__tests__', 'arch-wiki')]
             norm_r = r.replace('\\', '/')
-            if '/dist/' in norm_r or '/build/' in norm_r or '/node_modules/' in norm_r: continue
+            in_routes_dir = bool(re.search(r'/(?:routes|routers)(?:/|$)', norm_r))
             for f in files:
-                if f.endswith('.d.ts'): continue
-                if ('.routes.' in f or '.router.' in f or f.endswith('Routes.ts') or f.endswith('Routes.js')) and f.endswith(('.ts', '.js')):
-                    route_files.append(os.path.join(r, f))
-    
-    # Deduplicate route files by module key, preferring .ts over .js
+                if f.endswith('.d.ts') or re.search(r'\.(?:test|spec)\.(?:ts|js|mjs|cjs)$', f):
+                    continue
+                if not f.endswith(('.ts', '.js', '.mjs', '.cjs')):
+                    continue
+                is_named_route = bool(re.search(r'(?:\.(?:routes?|router)|(?:Routes?|Router))\.(?:ts|js|mjs|cjs)$', f))
+                if is_named_route or (in_routes_dir and not re.match(r'^index\.(?:ts|js|mjs|cjs)$', f)):
+                    route_files.append(os.path.normpath(os.path.abspath(os.path.join(r, f))))
+
+    # Deduplicate route files by (dir, stem), preferring .ts over .js
     dedup_routes = {}
     for rf in route_files:
         fn = os.path.basename(rf)
-        raw = re.sub(r'\.(routes|router)\.(ts|js)$', '', fn)
-        raw = re.sub(r'Routes\.(ts|js)$', '', raw).lower()
-        if raw not in dedup_routes or rf.endswith('.ts'):
-            dedup_routes[raw] = rf
+        stem = re.sub(r'\.(?:routes?|router)\.(?:ts|js|mjs|cjs)$', '', fn)
+        stem = re.sub(r'(?:Routes?|Router)\.(?:ts|js|mjs|cjs)$', '', stem)
+        stem = re.sub(r'\.(?:ts|js|mjs|cjs)$', '', stem).lower()
+        key_dedup = (os.path.dirname(rf), stem)
+        if key_dedup not in dedup_routes or rf.endswith('.ts'):
+            dedup_routes[key_dedup] = rf
     route_files = sorted(dedup_routes.values())
 
     modules = []
     for idx, rf in enumerate(route_files):
-        txt = open(rf, encoding='utf-8', errors='ignore').read()
+        raw_txt = _read(rf)
+        code = _js_strip_comments(raw_txt)
+        swagger_summaries = _parse_js_swagger_summaries(raw_txt)
         fn = os.path.basename(rf)
-        raw = re.sub(r'\.(routes|router)\.(ts|js)$', '', fn)
-        raw = re.sub(r'Routes\.(ts|js)$', '', raw)
-        name = raw.title(); mid = raw.lower().replace('-', '_')
+        rel_fn = os.path.relpath(rf, root).replace('\\', '/')
+        raw = re.sub(r'\.(?:routes?|router)\.(?:ts|js|mjs|cjs)$', '', fn)
+        raw = re.sub(r'(?:Routes?|Router)\.(?:ts|js|mjs|cjs)$', '', raw)
+        raw = re.sub(r'\.(?:ts|js|mjs|cjs)$', '', raw)
+        name = raw.replace('-', ' ').replace('_', ' ').title()
+        mid = raw.lower().replace('-', '_')
 
-        # Determine base path
+        # Determine base path: mount graph first, then fallback map, then default /api/v1/<key>
         key = raw.lower()
-        bp = base_paths.get(key, f"/api/v1/{key}")
+        bp = file_base_paths.get(rf) or base_paths.get(key) or f"/api/v1/{key}"
 
-        global_auth = bool(re.search(r'router\.use\((authenticateJWT|authenticate|authMiddleware|requireAuth)\)', txt)) or ('authenticateJWT' in txt) or ('authenticate' in txt)
-        
-        global_roles = re.findall(r"(?:authorizeRoles|authorize|requireRole|requirePermission|checkPermission|hasRole)\(([^)]+)\)", txt)
+        # File-level router.use(...) auth & role guards only (never match imports/comments)
+        global_auth = False
         g_roles = []
-        for r in global_roles:
-            cleaned = r.replace('[','').replace(']','').replace("'",'').replace('"','').strip()
-            for x in cleaned.split(','):
-                xc = x.strip()
-                if xc and xc not in g_roles:
-                    g_roles.append(xc)
+        for um in re.finditer(r'\brouter\s*\.\s*use\s*\(', code):
+            end = _js_balanced_parens(code, um.end() - 1)
+            use_args = code[um.end():end - 1]
+            # Skip path-scoped sub-router mounts like router.use('/sub', subRouter)
+            if re.match(r"^\s*['\"]", use_args):
+                continue
+            u_auth, u_perm = _express_extract_auth_perm(use_args, False, [])
+            if u_auth:
+                global_auth = True
+            if u_perm:
+                for p in u_perm.split(' | '):
+                    if p and p not in g_roles:
+                        g_roles.append(p)
 
         eps, seen = [], set()
-        for m in re.finditer(r"router\.(get|post|put|patch|delete)\s*\(\s*['\"]([^'\"]*)['\"]([\s\S]*?)(?=\n\s*router\.|\n\s*export|\n\s*const|\n\s*/\*\*|;\s*\n|\)\s*;|\)$)", txt, re.IGNORECASE):
-            method, path, rest = m.group(1).upper(), m.group(2), m.group(3)
-            key_ep = f"{method}:{path}"
-            if key_ep in seen: continue
+
+        def _add_ep(method, path, rest):
+            norm_ep_path = path if path else '/'
+            key_ep = f"{method}:{norm_ep_path}"
+            if key_ep in seen:
+                return
             seen.add(key_ep)
-            auth = global_auth or ('authenticateJWT' in rest) or ('authenticate' in rest) or ('auth' in path.lower()) or ('requirePermission' in rest)
-            
-            rm = re.search(r"(?:authorizeRoles|authorize|requireRole|requirePermission|checkPermission|hasRole)\(([^)]+)\)", rest)
-            if rm:
-                cleaned = rm.group(1).replace('[','').replace(']','').replace("'",'').replace('"','').strip()
-                perm_list = [x.strip() for x in cleaned.split(',') if x.strip()]
-                perm = ' | '.join(perm_list) if perm_list else None
-            else:
-                perm = ' | '.join(g_roles) if g_roles else None
+            auth, perm = _express_extract_auth_perm(rest, global_auth, g_roles)
+            # Lookup optional @swagger summary by full path or relative path
+            full_norm = re.sub(r'\{[^}]+\}|:[^/]+', ':param', _join_path(bp, norm_ep_path)).rstrip('/') or '/'
+            # Also try without /api and/or version prefix (/api/v1/auth/login or /v1/auth/login -> /auth/login)
+            no_ver_norm = re.sub(r'^/(?:api(?:/v\d+)?|v\d+)', '', full_norm) or '/'
+            rel_norm = re.sub(r'\{[^}]+\}|:[^/]+', ':param', norm_ep_path).rstrip('/') or '/'
+            desc = (swagger_summaries.get((method, full_norm))
+                    or swagger_summaries.get((method, no_ver_norm))
+                    or swagger_summaries.get((method, rel_norm))
+                    or _infer_desc(method, norm_ep_path, name))
+            eps.append({'method': method, 'path': norm_ep_path, 'auth': auth,
+                        'permission': perm, 'description': desc})
 
-            eps.append({'method': method, 'path': path, 'auth': auth,
-                        'permission': perm, 'description': _infer_desc(method, path, name)})
+        # 1. Chained router.route('/path').get(...).post(...).patch(...).delete(...)
+        for rm in re.finditer(r"\b(?:router|app)\s*\.\s*route\s*\(\s*['\"]([^'\"]*)['\"]\s*\)", code):
+            rpath = rm.group(1) or '/'
+            pos = rm.end()
+            while pos < len(code):
+                cm = re.match(r"\s*\.\s*(get|post|put|patch|delete|all)\s*\(", code[pos:], re.IGNORECASE)
+                if not cm:
+                    break
+                method = cm.group(1).upper()
+                open_idx = pos + cm.end() - 1
+                close_idx = _js_balanced_parens(code, open_idx)
+                rest = code[open_idx + 1:close_idx - 1]
+                if method != 'ALL':
+                    _add_ep(method, rpath, rest)
+                pos = close_idx
 
-        # Fallback if multiline lookahead misses single line at end of file
+        # 2. Direct router.get('/path', ...) / app.post('/path', ...)
+        for dm in re.finditer(r"\b(?:router|app)\s*\.\s*(get|post|put|patch|delete)\s*\(", code, re.IGNORECASE):
+            method = dm.group(1).upper()
+            open_idx = dm.end() - 1
+            close_idx = _js_balanced_parens(code, open_idx)
+            inner = code[open_idx + 1:close_idx - 1]
+            pm = re.match(r"\s*['\"]([^'\"]*)['\"]([\s\S]*)", inner)
+            if not pm:
+                continue
+            ep_path, rest = pm.group(1) or '/', pm.group(2)
+            _add_ep(method, ep_path, rest)
+
         if not eps:
-            for m in re.finditer(r"router\.(get|post|put|patch|delete)\s*\(\s*['\"]([^'\"]*)['\"]([^;\n]*?)(?:\)|;|\n)", txt, re.IGNORECASE):
-                method, path, rest = m.group(1).upper(), m.group(2), m.group(3)
-                key_ep = f"{method}:{path}"
-                if key_ep in seen: continue
-                seen.add(key_ep)
-                auth = global_auth or ('authenticateJWT' in rest) or ('authenticate' in rest) or ('auth' in path.lower()) or ('requirePermission' in rest)
-                rm = re.search(r"(?:authorizeRoles|authorize|requireRole|requirePermission|checkPermission|hasRole)\(([^)]+)\)", rest)
-                perm = rm.group(1).replace("'",'').replace('"','').strip() if rm else (' | '.join(g_roles) if g_roles else None)
-                eps.append({'method': method, 'path': path, 'auth': auth, 'permission': perm, 'description': _infer_desc(method, path, name)})
-
-        if not eps: continue
-        perms = list(set(e['permission'] for e in eps if e.get('permission')))
-        modules.append({
+            continue
+        perms = sorted(set(e['permission'] for e in eps if e.get('permission')))
+        mod_entry = {
             'id': mid, 'name': name, 'basePath': bp,
             'description': f"{name} module — {len(eps)} endpoint(s)",
-            'color': _color(raw, idx), 'icon': _icon(raw), 'files': [fn],
+            'color': _color(raw, idx), 'icon': _icon(raw), 'files': [rel_fn],
             'permissions': perms, 'endpoints': eps
-        })
+        }
+        if 'swagger-ui-express' in raw_txt or 'swaggerUi' in raw_txt:
+            mod_entry['_isSwaggerUi'] = True
+        modules.append(mod_entry)
+    return modules
+
+def _py_strip_comments(txt):
+    """Strip Python # comments outside string literals while preserving line structure."""
+    out = []
+    for line in txt.splitlines(True):
+        in_str = None
+        esc = False
+        cut = len(line)
+        for i, ch in enumerate(line):
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == '\\':
+                    esc = True
+                elif ch == in_str:
+                    in_str = None
+            else:
+                if ch in ('"', "'"):
+                    in_str = ch
+                elif ch == '#':
+                    cut = i
+                    break
+        out.append(line[:cut] + ('\n' if cut < len(line) and line.endswith('\n') else ''))
+    return ''.join(out)
+
+def _scan_nestjs(root):
+    """Scan NestJS @Controller / @Get|@Post|@Put|@Patch|@Delete / @UseGuards / @Roles decorators."""
+    files = []
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'test', 'tests', '__tests__', 'arch-wiki')]
+        for f in sorted(fls):
+            if f.endswith('.ts') and not f.endswith('.d.ts') and not re.search(r'\.(?:test|spec)\.ts$', f):
+                fp = os.path.join(r, f)
+                txt = _read(fp)
+                if '@Controller' in txt:
+                    files.append(fp)
+
+    modules = []
+    for idx, rf in enumerate(files):
+        code = _js_strip_comments(_read(rf))
+        cm = re.search(r'@Controller\s*\(([^)]*)\)', code)
+        if not cm:
+            continue
+        c_args = cm.group(1)
+        path_m = re.search(r"(?:path\s*:\s*)?['\"]([^'\"]*)['\"]", c_args)
+        base_path = _join_path('/', path_m.group(1)) if path_m else '/'
+
+        class_pos = code.find('class ', cm.end())
+        header = code[:class_pos] if class_pos != -1 else code[:cm.end() + 200]
+        class_auth = bool(re.search(r'@UseGuards\s*\(', header))
+        class_roles = []
+        for rm in re.finditer(r'@(?:Roles|Permissions)\s*\(([^)]*)\)', header):
+            class_roles.extend(re.findall(r"['\"]([^'\"]+)['\"]", rm.group(1)))
+
+        body = code[class_pos:] if class_pos != -1 else code[cm.end():]
+        eps, seen = [], set()
+        fn = os.path.basename(rf)
+        rel_fn = os.path.relpath(rf, root).replace('\\', '/')
+        raw = re.sub(r'\.controller\.ts$', '', fn, flags=re.IGNORECASE).replace('.ts', '')
+        name = raw.replace('-', ' ').replace('_', ' ').title()
+        mid = raw.lower().replace('-', '_')
+
+        # Split class body into decorator+method segments by matching HTTP method decorators
+        dec_matches = list(re.finditer(r'@(Get|Post|Put|Patch|Delete)\s*\(([^)]*)\)', body))
+        for i, m in enumerate(dec_matches):
+            method = m.group(1).upper()
+            p_m = re.search(r"['\"]([^'\"]*)['\"]", m.group(2))
+            ep_path = _join_path('/', p_m.group(1)) if (p_m and p_m.group(1)) else '/'
+            key_ep = f"{method}:{ep_path}"
+            if key_ep in seen:
+                continue
+            seen.add(key_ep)
+
+            # Look in the local window around this decorator (strictly after previous method's closing '}')
+            win_start = dec_matches[i - 1].end() if i > 0 else 0
+            prev_brace = body.rfind('}', win_start, m.start())
+            if prev_brace != -1:
+                win_start = prev_brace + 1
+            win_end = dec_matches[i + 1].start() if i + 1 < len(dec_matches) else len(body)
+            seg_before = body[max(win_start, m.start() - 300):m.start()]
+            brace_after = body.find('{', m.end())
+            seg_after = body[m.end():min(win_end, brace_after if brace_after != -1 else m.end() + 300)]
+            local = seg_before + '\n' + seg_after
+
+            is_public = bool(re.search(r'@Public\s*\(', local))
+            m_roles = []
+            for rm in re.finditer(r'@(?:Roles|Permissions)\s*\(([^)]*)\)', local):
+                m_roles.extend(re.findall(r"['\"]([^'\"]+)['\"]", rm.group(1)))
+            roles = m_roles or class_roles
+            auth = False if is_public else bool(class_auth or re.search(r'@UseGuards\s*\(', local) or roles)
+            perm = ' | '.join(dict.fromkeys(roles)) if roles else None
+
+            op_m = re.search(r"@ApiOperation\s*\(\s*\{[^}]*summary\s*:\s*['\"]([^'\"]+)['\"]", local)
+            desc = op_m.group(1) if op_m else _infer_desc(method, ep_path, name)
+            eps.append({'method': method, 'path': ep_path, 'auth': auth, 'permission': perm, 'description': desc})
+
+        if eps:
+            modules.append({
+                'id': mid, 'name': name, 'basePath': base_path,
+                'description': f"{name} controller — {len(eps)} endpoint(s)",
+                'color': _color(raw, idx), 'icon': _icon(raw), 'files': [rel_fn],
+                'permissions': sorted(set(e['permission'] for e in eps if e.get('permission'))),
+                'endpoints': eps,
+            })
+    return modules
+
+def _scan_fastify(root):
+    """Scan Fastify plugin registrations (.register(fn, { prefix })) and route definitions."""
+    src_dirs = []
+    for sub in ['', 'backend', 'api', 'server', 'app', 'apps/api']:
+        c = os.path.join(root, sub, 'src') if sub else os.path.join(root, 'src')
+        if os.path.isdir(c): src_dirs.append(c)
+    if not src_dirs:
+        src_dirs = [root]
+
+    file_prefixes = {}
+    for sdir in src_dirs:
+        for r, dirs, fls in os.walk(sdir):
+            dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'test', 'tests', '__tests__', 'arch-wiki')]
+            for f in fls:
+                if not f.endswith(('.ts', '.js', '.mjs', '.cjs')) or f.endswith('.d.ts'):
+                    continue
+                fp = os.path.normpath(os.path.abspath(os.path.join(r, f)))
+                code = _js_strip_comments(_read(fp))
+                var_map = {}
+                for im in re.finditer(r"import\s+(\w+)\s+from\s+['\"]([^'\"]+)['\"]", code):
+                    res = _resolve_js_module(fp, im.group(2))
+                    if res: var_map[im.group(1)] = res
+                for rm in re.finditer(r"(?:const|let|var)\s+(\w+)\s*=\s*require\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", code):
+                    res = _resolve_js_module(fp, rm.group(2))
+                    if res: var_map[rm.group(1)] = res
+                for reg in re.finditer(r"\.\s*register\s*\(\s*(\w+)\s*,\s*\{[^}]*prefix\s*:\s*['\"]([^'\"]+)['\"]", code):
+                    target = var_map.get(reg.group(1))
+                    if target:
+                        file_prefixes[target] = reg.group(2).rstrip('/') or '/'
+
+    modules = []
+    route_files = []
+    for sdir in src_dirs:
+        for r, dirs, fls in os.walk(sdir):
+            dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'test', 'tests', '__tests__', 'arch-wiki')]
+            for f in sorted(fls):
+                if not f.endswith(('.ts', '.js', '.mjs', '.cjs')) or f.endswith('.d.ts') or re.search(r'\.(?:test|spec)\.', f):
+                    continue
+                route_files.append(os.path.normpath(os.path.abspath(os.path.join(r, f))))
+
+    for idx, rf in enumerate(sorted(set(route_files))):
+        code = _js_strip_comments(_read(rf))
+        eps, seen = [], set()
+        fn = os.path.basename(rf)
+        rel_fn = os.path.relpath(rf, root).replace('\\', '/')
+        raw = re.sub(r'\.(?:routes?|plugin)\.(?:ts|js|mjs|cjs)$', '', fn)
+        raw = re.sub(r'\.(?:ts|js|mjs|cjs)$', '', raw)
+        name = raw.replace('-', ' ').replace('_', ' ').title()
+        mid = raw.lower().replace('-', '_')
+        bp = file_prefixes.get(rf, f"/api/v1/{mid}")
+
+        for m in re.finditer(r"\b(?:fastify|app|server|instance)\s*\.\s*(get|post|put|patch|delete)\s*\(", code, re.IGNORECASE):
+            method = m.group(1).upper()
+            close_idx = _js_balanced_parens(code, m.end() - 1)
+            inner = code[m.end():close_idx - 1]
+            pm = re.match(r"\s*['\"]([^'\"]*)['\"]([\s\S]*)", inner)
+            if not pm:
+                continue
+            ep_path = pm.group(1) or '/'
+            rest = pm.group(2)
+            key_ep = f"{method}:{ep_path}"
+            if key_ep in seen:
+                continue
+            seen.add(key_ep)
+            auth, perm = _express_extract_auth_perm(rest, False, [])
+            if not auth and re.search(r'\b(?:preHandler|onRequest)\b[\s\S]*?(?:authenticate|verifyJwt|auth)', rest, re.IGNORECASE):
+                auth = True
+            eps.append({'method': method, 'path': ep_path, 'auth': auth, 'permission': perm, 'description': _infer_desc(method, ep_path, name)})
+
+        if eps:
+            modules.append({
+                'id': mid, 'name': name, 'basePath': bp,
+                'description': f"{name} Fastify plugin — {len(eps)} endpoint(s)",
+                'color': _color(raw, idx), 'icon': _icon(raw), 'files': [rel_fn],
+                'permissions': sorted(set(e['permission'] for e in eps if e.get('permission'))),
+                'endpoints': eps,
+            })
     return modules
 
 def _scan_fastapi(root):
     app_prefixes = {}
     for r, _, fls in os.walk(root):
         norm_r = r.replace('\\', '/')
-        if any(x in norm_r for x in ['/__pycache__/', '/venv/', '/.git/', '/tests/', '/test/', '/node_modules/']):
+        if any(x in norm_r for x in ['/__pycache__/', '/venv/', '/.git/', '/tests/', '/test/', '/node_modules/', '/arch-wiki/']):
             continue
         for f in fls:
             if f.endswith('.py'):
                 fp = os.path.join(r, f)
-                txt = open(fp, encoding='utf-8', errors='ignore').read()
+                txt = _py_strip_comments(_read(fp))
                 for m in re.finditer(r"include_router\s*\(\s*(\w+)\s*,[\s\S]*?prefix=['\"]([^'\"]+)['\"]", txt):
                     router_var, pfx = m.group(1), m.group(2)
                     key = router_var.replace('_router', '').replace('router', '').lower()
@@ -720,7 +1236,7 @@ def _scan_fastapi(root):
     route_files = []
     for r, _, files in os.walk(root):
         norm_r = r.replace('\\', '/')
-        if any(x in norm_r for x in ['/__pycache__/', '/venv/', '/.git/', '/tests/', '/test/', '/node_modules/']):
+        if any(x in norm_r for x in ['/__pycache__/', '/venv/', '/.git/', '/tests/', '/test/', '/node_modules/', '/arch-wiki/']):
             continue
         for f in files:
             if f.endswith('.py') and not f.startswith('test_') and f != '__init__.py':
@@ -728,7 +1244,7 @@ def _scan_fastapi(root):
 
     modules = []
     for idx, rf in enumerate(sorted(set(route_files))):
-        txt = open(rf, encoding='utf-8', errors='ignore').read()
+        txt = _py_strip_comments(_read(rf))
         if not re.search(r"@(?:router|app|api)\.(get|post|put|patch|delete)", txt, re.IGNORECASE):
             continue
         fn = os.path.basename(rf)
@@ -738,23 +1254,38 @@ def _scan_fastapi(root):
 
         pm = re.search(r"APIRouter\([\s\S]*?prefix=['\"]([^'\"]+)['\"]", txt)
         bp = pm.group(1) if pm else app_prefixes.get(mid, f"/api/{raw.replace('_', '-')}")
+        router_deps = bool(re.search(r"APIRouter\([\s\S]*?dependencies\s*=", txt))
 
         eps = []
         seen = set()
-        for m in re.finditer(r"@(?:router|app|api)\.(get|post|put|patch|delete)\s*\(\s*['\"]([^'\"]*)['\"]", txt, re.IGNORECASE):
-            method, path = m.group(1).upper(), m.group(2) or '/'
+        matches = list(re.finditer(r"@(?:router|app|api)\.(get|post|put|patch|delete)\s*\(", txt, re.IGNORECASE))
+        for i, m in enumerate(matches):
+            method = m.group(1).upper()
+            close_idx = _js_balanced_parens(txt, m.end() - 1)
+            dec_args = txt[m.end():close_idx - 1]
+            p_m = re.match(r"\s*['\"]([^'\"]*)['\"]", dec_args)
+            if not p_m:
+                continue
+            path = p_m.group(1) or '/'
             key_ep = f"{method}:{path}"
             if key_ep in seen:
                 continue
             seen.add(key_ep)
 
-            auth = ('Depends' in txt or 'get_current_user' in txt or 'require_' in txt or 'Security' in txt)
+            # Inspect only this endpoint's decorator + function signature for per-route auth
+            next_start = matches[i + 1].start() if i + 1 < len(matches) else len(txt)
+            sig_m = re.search(r'(?:async\s+)?def\s+\w+\s*\(([\s\S]*?)\)\s*(?:->[\s\S]*?)?:', txt[close_idx:next_start])
+            sig_text = (dec_args + '\n' + (sig_m.group(1) if sig_m else ''))
+            auth = bool(router_deps or re.search(r'\b(?:Depends|Security|get_current_user|require_)\b', sig_text))
+
+            sum_m = re.search(r"summary\s*=\s*['\"]([^'\"]+)['\"]", dec_args)
+            desc = sum_m.group(1) if sum_m else _infer_desc(method, path, name)
             eps.append({
                 'method': method,
                 'path': path,
                 'auth': auth,
                 'permission': None,
-                'description': _infer_desc(method, path, name)
+                'description': desc,
             })
 
         if eps:
@@ -769,6 +1300,477 @@ def _scan_fastapi(root):
                 'permissions': [],
                 'endpoints': eps
             })
+    return modules
+
+def _scan_django(root):
+    """Scan Django urls.py path()/re_path()/DRF router.register() routes."""
+    modules = []
+    idx = 0
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('__pycache__', 'venv', '.venv', '.git', 'tests', 'test', 'migrations', 'node_modules', 'arch-wiki')]
+        for f in sorted(fls):
+            if f != 'urls.py':
+                continue
+            rf = os.path.join(r, f)
+            txt = _py_strip_comments(_read(rf))
+            rel = os.path.relpath(rf, root).replace('\\', '/')
+            folder = os.path.basename(r) if r != root else 'root'
+            mid = folder.lower().replace('-', '_')
+            name = folder.replace('-', ' ').replace('_', ' ').title()
+            eps, seen = [], set()
+            for pm in re.finditer(r"\b(?:re_)?path\s*\(\s*r?['\"]([^'\"]*)['\"]\s*,\s*([^,\)]+)", txt):
+                raw_p, target = pm.group(1).strip('^$'), pm.group(2).strip()
+                if 'include(' in target:
+                    continue
+                norm_p = '/' + raw_p.lstrip('/')
+                if norm_p != '/' and norm_p.endswith('/'):
+                    norm_p = norm_p.rstrip('/')
+                if f"GET:{norm_p}" in seen:
+                    continue
+                seen.add(f"GET:{norm_p}")
+                auth = bool(re.search(r'login_required|permission_required', target))
+                eps.append({'method': 'GET', 'path': norm_p, 'auth': auth, 'permission': None, 'description': _infer_desc('GET', norm_p, name)})
+            for rm in re.finditer(r"\.register\s*\(\s*r?['\"]([^'\"]+)['\"]", txt):
+                prefix = '/' + rm.group(1).strip('/')
+                for meth, sub in [('GET', prefix), ('POST', prefix), ('GET', f"{prefix}/{{id}}"), ('PUT', f"{prefix}/{{id}}"), ('DELETE', f"{prefix}/{{id}}")]:
+                    if f"{meth}:{sub}" not in seen:
+                        seen.add(f"{meth}:{sub}")
+                        eps.append({'method': meth, 'path': sub, 'auth': True, 'permission': None, 'description': _infer_desc(meth, sub, name)})
+            if eps:
+                modules.append({
+                    'id': mid, 'name': name, 'basePath': '/',
+                    'description': f"{name} Django URLs — {len(eps)} endpoint(s)",
+                    'color': _color(mid, idx), 'icon': _icon(mid), 'files': [rel],
+                    'permissions': [], 'endpoints': eps,
+                })
+                idx += 1
+    return modules
+
+def _scan_flask(root):
+    """Scan Flask @bp.route(..., methods=[...]) and @bp.get/post/put/patch/delete decorators."""
+    modules = []
+    idx = 0
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('__pycache__', 'venv', '.venv', '.git', 'tests', 'test', 'node_modules', 'arch-wiki')]
+        for f in sorted(fls):
+            if not f.endswith('.py') or f.startswith('test_'):
+                continue
+            rf = os.path.join(r, f)
+            txt = _py_strip_comments(_read(rf))
+            if not re.search(r'@\w+\.(?:route|get|post|put|patch|delete)\s*\(', txt):
+                continue
+            rel = os.path.relpath(rf, root).replace('\\', '/')
+            bp_prefixes = {}
+            for bm in re.finditer(r'(\w+)\s*=\s*Blueprint\s*\(([^)]*)\)', txt):
+                var, args = bm.group(1), bm.group(2)
+                um = re.search(r"url_prefix\s*=\s*['\"]([^'\"]+)['\"]", args)
+                bp_prefixes[var] = um.group(1).rstrip('/') if um else ''
+
+            raw = re.sub(r'\.py$', '', f)
+            mid = raw.lower().replace('-', '_')
+            name = raw.replace('_', ' ').title()
+            eps, seen = [], set()
+            base_path = next((v for v in bp_prefixes.values() if v), '/')
+
+            matches = list(re.finditer(r'@(\w+)\.(route|get|post|put|patch|delete)\s*\(', txt))
+            for i, m in enumerate(matches):
+                var, kind = m.group(1), m.group(2).lower()
+                close_idx = _js_balanced_parens(txt, m.end() - 1)
+                args = txt[m.end():close_idx - 1]
+                pm = re.match(r"\s*['\"]([^'\"]*)['\"]", args)
+                if not pm:
+                    continue
+                ep_path = pm.group(1) or '/'
+                if kind == 'route':
+                    mm = re.search(r'methods\s*=\s*\[([^\]]+)\]', args)
+                    methods = [x.upper() for x in re.findall(r"['\"]([A-Za-z]+)['\"]", mm.group(1))] if mm else ['GET']
+                else:
+                    methods = [kind.upper()]
+                next_start = matches[i + 1].start() if i + 1 < len(matches) else len(txt)
+                local = txt[close_idx:min(next_start, close_idx + 200)]
+                auth = bool(re.search(r'@(?:login_required|jwt_required|roles_required)', local))
+                for meth in methods:
+                    key_ep = f"{meth}:{ep_path}"
+                    if key_ep in seen:
+                        continue
+                    seen.add(key_ep)
+                    eps.append({'method': meth, 'path': ep_path, 'auth': auth, 'permission': None, 'description': _infer_desc(meth, ep_path, name)})
+
+            if eps:
+                modules.append({
+                    'id': mid, 'name': name, 'basePath': base_path,
+                    'description': f"{name} Flask Blueprint — {len(eps)} endpoint(s)",
+                    'color': _color(mid, idx), 'icon': _icon(mid), 'files': [rel],
+                    'permissions': [], 'endpoints': eps,
+                })
+                idx += 1
+    return modules
+
+def _scan_go(root):
+    """Scan Go Gin / Echo / Fiber router groups and HTTP route registrations."""
+    modules = []
+    idx = 0
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('vendor', '.git', 'node_modules', 'arch-wiki')]
+        for f in sorted(fls):
+            if not f.endswith('.go') or f.endswith('_test.go'):
+                continue
+            rf = os.path.join(r, f)
+            code = _js_strip_comments(_read(rf))
+            groups = {}
+            for gm in re.finditer(r'(\w+)\s*:?=\s*(\w+)\.Group\s*\(\s*"([^"]*)"', code):
+                var, parent, seg = gm.group(1), gm.group(2), gm.group(3)
+                groups[var] = _join_path(groups.get(parent, ''), seg)
+
+            eps, seen = [], set()
+            raw = f[:-3]
+            mid = raw.lower().replace('-', '_')
+            name = raw.replace('_', ' ').title()
+            rel = os.path.relpath(rf, root).replace('\\', '/')
+
+            for m in re.finditer(r'\b(\w+)\.(GET|POST|PUT|PATCH|DELETE|Get|Post|Put|Patch|Delete)\s*\(\s*"([^"]*)"\s*,([^)]*)\)', code):
+                var, method, sub, rest = m.group(1), m.group(2).upper(), m.group(3), m.group(4)
+                full = _join_path(groups.get(var, ''), sub)
+                key_ep = f"{method}:{full}"
+                if key_ep in seen:
+                    continue
+                seen.add(key_ep)
+                auth = bool(re.search(r'auth|jwt|require|guard', rest, re.IGNORECASE))
+                eps.append({'method': method, 'path': full, 'auth': auth, 'permission': None, 'description': _infer_desc(method, full, name)})
+
+            if eps:
+                bp = _common_path_prefix([e['path'] for e in eps])
+                for e in eps:
+                    rel_p = e['path'][len(bp):] if bp != '/' and e['path'].startswith(bp) else e['path']
+                    e['path'] = rel_p or '/'
+                modules.append({
+                    'id': mid, 'name': name, 'basePath': bp,
+                    'description': f"{name} Go router — {len(eps)} endpoint(s)",
+                    'color': _color(mid, idx), 'icon': _icon(mid), 'files': [rel],
+                    'permissions': [], 'endpoints': eps,
+                })
+                idx += 1
+    return modules
+
+def _scan_dotnet(root):
+    """Scan ASP.NET Core [ApiController]/[Route]/[Http*] attributes and Minimal APIs."""
+    modules = []
+    idx = 0
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('bin', 'obj', '.git', 'node_modules', 'arch-wiki')]
+        for f in sorted(fls):
+            if not f.endswith('.cs') or f.endswith('Tests.cs'):
+                continue
+            rf = os.path.join(r, f)
+            code = _js_strip_comments(_read(rf))
+            if not re.search(r'\[Http(?:Get|Post|Put|Patch|Delete)\b|\.Map(?:Get|Post|Put|Patch|Delete)\s*\(', code):
+                continue
+            rel = os.path.relpath(rf, root).replace('\\', '/')
+            raw = f.replace('Controller.cs', '').replace('.cs', '')
+            mid = raw.lower().replace('-', '_')
+            name = raw.replace('_', ' ').title()
+
+            class_pos = code.find('class ')
+            header = code[:class_pos] if class_pos != -1 else ''
+            rt_m = re.search(r'\[Route\s*\(\s*"([^"]*)"\s*\)\]', header)
+            base_path = _join_path('/', rt_m.group(1).replace('[controller]', mid)) if rt_m else '/'
+            class_auth = bool(re.search(r'\[Authorize\b', header))
+            role_m = re.search(r'\[Authorize\s*\([^)]*Roles\s*=\s*"([^"]+)"', header)
+            class_perm = ' | '.join(x.strip() for x in role_m.group(1).split(',')) if role_m else None
+
+            eps, seen = [], set()
+            body = code[class_pos:] if class_pos != -1 else code
+            matches = list(re.finditer(r'\[Http(Get|Post|Put|Patch|Delete)(?:\s*\(\s*"([^"]*)"\s*\))?\]', body))
+            for i, m in enumerate(matches):
+                method = m.group(1).upper()
+                ep_path = _join_path('/', m.group(2)) if m.group(2) else '/'
+                key_ep = f"{method}:{ep_path}"
+                if key_ep in seen:
+                    continue
+                seen.add(key_ep)
+                win_start = matches[i - 1].end() if i > 0 else 0
+                local = body[max(win_start, m.start() - 200):m.end() + 120]
+                is_anon = bool(re.search(r'\[AllowAnonymous\b', local))
+                m_role = re.search(r'\[Authorize\s*\([^)]*Roles\s*=\s*"([^"]+)"', local)
+                perm = (' | '.join(x.strip() for x in m_role.group(1).split(',')) if m_role else class_perm) if not is_anon else None
+                auth = False if is_anon else bool(class_auth or re.search(r'\[Authorize\b', local) or perm)
+                eps.append({'method': method, 'path': ep_path, 'auth': auth, 'permission': perm, 'description': _infer_desc(method, ep_path, name)})
+
+            # Minimal APIs: app.MapGet("/path", ...)
+            for mm in re.finditer(r'\b\w+\.Map(Get|Post|Put|Patch|Delete)\s*\(\s*"([^"]+)"', code):
+                method, ep_path = mm.group(1).upper(), _join_path('/', mm.group(2))
+                key_ep = f"{method}:{ep_path}"
+                if key_ep not in seen:
+                    seen.add(key_ep)
+                    eps.append({'method': method, 'path': ep_path, 'auth': False, 'permission': None, 'description': _infer_desc(method, ep_path, name)})
+
+            if eps:
+                modules.append({
+                    'id': mid, 'name': name, 'basePath': base_path,
+                    'description': f"{name} ASP.NET Core controller — {len(eps)} endpoint(s)",
+                    'color': _color(mid, idx), 'icon': _icon(mid), 'files': [rel],
+                    'permissions': sorted(set(e['permission'] for e in eps if e.get('permission'))),
+                    'endpoints': eps,
+                })
+                idx += 1
+    return modules
+
+def _scan_laravel(root):
+    """Scan PHP / Laravel routes/api.php & routes/web.php (Route::prefix, middleware, group, apiResource, get/post/...)."""
+    route_files = []
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('vendor', 'node_modules', '.git', 'storage', 'tests', 'arch-wiki')]
+        if os.path.basename(r) == 'routes':
+            for f in sorted(fls):
+                if f in ('api.php', 'web.php') or f.endswith('.php'):
+                    route_files.append(os.path.join(r, f))
+
+    modules = []
+    for idx, rf in enumerate(route_files):
+        raw_txt = _read(rf)
+        # Strip //, /* */, and # comments
+        code = _py_strip_comments(_js_strip_comments(raw_txt))
+        rel = os.path.relpath(rf, root).replace('\\', '/')
+        fn = os.path.basename(rf)
+        default_pfx = '/api' if fn == 'api.php' else ''
+        raw = fn[:-4]
+        mid = raw.lower().replace('-', '_')
+        name = raw.replace('_', ' ').title()
+
+        eps, seen = [], set()
+        # Track nested Route::...->group(function () { ... }) scopes by brace depth
+        group_stack = []  # [(brace_depth_after_open, prefix, auth, perms)]
+        depth = 0
+        lines = code.splitlines()
+        for line in lines:
+            # Detect group header opening on this line
+            if '->group' in line or 'Route::group' in line:
+                g_pfx = ''
+                pm = re.search(r"prefix\s*\(\s*['\"]([^'\"]+)['\"]\s*\)|['\"]prefix['\"]\s*=>\s*['\"]([^'\"]+)['\"]", line)
+                if pm:
+                    g_pfx = pm.group(1) or pm.group(2) or ''
+                g_auth = bool(re.search(r"middleware\s*\([^)]*['\"]auth(?::[\w-]+)?['\"]", line))
+                g_perms = re.findall(r"(?:can|role|permission):([A-Za-z0-9_.:-]+)", line)
+                if '{' in line:
+                    group_stack.append((depth + 1, g_pfx, g_auth, g_perms))
+
+            # Active inherited context from group_stack
+            cur_pfx = default_pfx
+            cur_auth = False
+            cur_perms = []
+            for _, gp, ga, gpr in group_stack:
+                if gp:
+                    cur_pfx = _join_path(cur_pfx, gp)
+                if ga:
+                    cur_auth = True
+                for p in gpr:
+                    if p not in cur_perms:
+                        cur_perms.append(p)
+
+            # Route::apiResource('orders', ...) or Route::resource(...)
+            rm = re.search(r"Route::(apiResource|resource)\s*\(\s*['\"]([^'\"]+)['\"]", line)
+            if rm:
+                res_name = rm.group(2).strip('/')
+                res_base = _join_path(cur_pfx, res_name)
+                line_auth = cur_auth or bool(re.search(r"middleware\s*\([^)]*['\"]auth(?::[\w-]+)?['\"]", line))
+                line_perms = list(cur_perms)
+                for p in re.findall(r"(?:can|role|permission):([A-Za-z0-9_.:-]+)", line):
+                    if p not in line_perms:
+                        line_perms.append(p)
+                perm_str = ' | '.join(line_perms) if line_perms else None
+                for meth, sub in [('GET', ''), ('POST', ''), ('GET', '/{id}'), ('PUT', '/{id}'), ('DELETE', '/{id}')]:
+                    full = _join_path(res_base, sub)
+                    if f"{meth}:{full}" not in seen:
+                        seen.add(f"{meth}:{full}")
+                        eps.append({'method': meth, 'path': full, 'auth': bool(line_auth or perm_str),
+                                    'permission': perm_str, 'description': _infer_desc(meth, full, name)})
+            else:
+                dm = re.search(r"Route::(get|post|put|patch|delete)\s*\(\s*['\"]([^'\"]*)['\"]", line, re.IGNORECASE)
+                if dm:
+                    meth = dm.group(1).upper()
+                    full = _join_path(cur_pfx, dm.group(2))
+                    line_auth = cur_auth or bool(re.search(r"middleware\s*\([^)]*['\"]auth(?::[\w-]+)?['\"]", line))
+                    line_perms = list(cur_perms)
+                    for p in re.findall(r"(?:can|role|permission):([A-Za-z0-9_.:-]+)", line):
+                        if p not in line_perms:
+                            line_perms.append(p)
+                    perm_str = ' | '.join(line_perms) if line_perms else None
+                    if f"{meth}:{full}" not in seen:
+                        seen.add(f"{meth}:{full}")
+                        eps.append({'method': meth, 'path': full, 'auth': bool(line_auth or perm_str),
+                                    'permission': perm_str, 'description': _infer_desc(meth, full, name)})
+
+            depth += line.count('{') - line.count('}')
+            while group_stack and depth < group_stack[-1][0]:
+                group_stack.pop()
+
+        if eps:
+            bp = _common_path_prefix([e['path'] for e in eps])
+            for e in eps:
+                rel_p = e['path'][len(bp):] if bp != '/' and e['path'].startswith(bp) else e['path']
+                e['path'] = rel_p or '/'
+            modules.append({
+                'id': mid, 'name': name, 'basePath': bp,
+                'description': f"{name} Laravel routes — {len(eps)} endpoint(s)",
+                'color': _color(mid, idx), 'icon': _icon(mid), 'files': [rel],
+                'permissions': sorted(set(e['permission'] for e in eps if e.get('permission'))),
+                'endpoints': eps,
+            })
+    return modules
+
+def _scan_rails(root):
+    """Scan Ruby on Rails config/routes.rb (namespace, scope, resources, get/post/put/patch/delete)."""
+    route_files = []
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('vendor', 'node_modules', '.git', 'tmp', 'log', 'test', 'spec', 'arch-wiki')]
+        if os.path.basename(r) == 'config' and 'routes.rb' in fls:
+            route_files.append(os.path.join(r, 'routes.rb'))
+
+    modules = []
+    for idx, rf in enumerate(route_files):
+        code = _py_strip_comments(_read(rf))
+        rel = os.path.relpath(rf, root).replace('\\', '/')
+        eps, seen = [], set()
+        # Stack of (kind, segment) for do ... end blocks
+        block_stack = []
+        for raw_line in code.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if re.match(r'^end\b', line):
+                if block_stack:
+                    block_stack.pop()
+                continue
+
+            cur_pfx = ''
+            for _, seg in block_stack:
+                if seg:
+                    cur_pfx = _join_path(cur_pfx, seg)
+
+            # namespace :api do  |  scope '/api' do
+            ns_m = re.match(r"^namespace\s+:([A-Za-z0-9_]+)\b.*\bdo\b", line)
+            if ns_m:
+                block_stack.append(('ns', ns_m.group(1)))
+                continue
+            sc_m = re.match(r"^scope\s+['\"]([^'\"]+)['\"].*\bdo\b", line)
+            if sc_m:
+                block_stack.append(('scope', sc_m.group(1)))
+                continue
+            if re.search(r'\bdo\b(?:\s*\|[^|]*\|)?\s*$', line) and not re.match(r'^resources?\b', line):
+                block_stack.append(('other', ''))
+                continue
+
+            # resources :orders, only: [:index, :show, :create]
+            res_m = re.match(r"^resources\s+:([A-Za-z0-9_]+)(.*)", line)
+            if res_m:
+                res_name, rest = res_m.group(1), res_m.group(2)
+                res_base = _join_path(cur_pfx, res_name)
+                only_m = re.search(r'only:\s*(?:\[([^\]]+)\]|%i\[([^\]]+)\])', rest)
+                if only_m:
+                    raw_actions = only_m.group(1) or only_m.group(2) or ''
+                    actions = [a.strip().lstrip(':') for a in re.split(r'[,\s]+', raw_actions) if a.strip()]
+                else:
+                    actions = ['index', 'show', 'create', 'update', 'destroy']
+                action_map = {
+                    'index': ('GET', ''), 'create': ('POST', ''),
+                    'show': ('GET', '/:id'), 'update': ('PATCH', '/:id'), 'destroy': ('DELETE', '/:id'),
+                }
+                for act in actions:
+                    if act in action_map:
+                        meth, sub = action_map[act]
+                        full = _join_path(res_base, sub)
+                        if f"{meth}:{full}" not in seen:
+                            seen.add(f"{meth}:{full}")
+                            eps.append({'method': meth, 'path': full, 'auth': False, 'permission': None,
+                                        'description': _infer_desc(meth, full, res_name.title())})
+                if re.search(r'\bdo\b\s*$', line):
+                    block_stack.append(('res', f"{res_name}/:{res_name.rstrip('s')}_id"))
+                continue
+
+            # Explicit verb: get '/health', to: 'health#show'
+            vm = re.match(r"^(get|post|put|patch|delete)\s+['\"]([^'\"]+)['\"]", line, re.IGNORECASE)
+            if vm:
+                meth, sub = vm.group(1).upper(), vm.group(2)
+                full = _join_path(cur_pfx, sub)
+                if f"{meth}:{full}" not in seen:
+                    seen.add(f"{meth}:{full}")
+                    eps.append({'method': meth, 'path': full, 'auth': False, 'permission': None,
+                                'description': _infer_desc(meth, full, 'Rails')})
+
+        if eps:
+            bp = _common_path_prefix([e['path'] for e in eps])
+            for e in eps:
+                rel_p = e['path'][len(bp):] if bp != '/' and e['path'].startswith(bp) else e['path']
+                e['path'] = rel_p or '/'
+            modules.append({
+                'id': 'rails_routes' if idx == 0 else f"rails_routes_{idx}",
+                'name': 'Rails Routes', 'basePath': bp,
+                'description': f"Rails routes — {len(eps)} endpoint(s)",
+                'color': _color('rails', idx), 'icon': _icon('routes'), 'files': [rel],
+                'permissions': [], 'endpoints': eps,
+            })
+    return modules
+
+def _scan_rust(root):
+    """Scan Rust Axum (.route('/path', get(...).post(...)), .nest()) and Actix-web (#[get('/path')], web::scope)."""
+    modules = []
+    idx = 0
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('target', '.git', 'tests', 'node_modules', 'arch-wiki')]
+        for f in sorted(fls):
+            if not f.endswith('.rs'):
+                continue
+            rf = os.path.join(r, f)
+            code = _js_strip_comments(_read(rf))
+            if not re.search(r'\.route\s*\(|#\[(?:get|post|put|patch|delete)\s*\(', code):
+                continue
+            rel = os.path.relpath(rf, root).replace('\\', '/')
+            raw = f[:-3]
+            mid = raw.lower().replace('-', '_')
+            name = raw.replace('_', ' ').title()
+            eps, seen = [], set()
+
+            # Optional Actix web::scope("/api/v1") prefix in file
+            sc_m = re.search(r'web::scope\s*\(\s*"([^"]+)"\s*\)', code)
+            scope_pfx = sc_m.group(1).rstrip('/') if sc_m else ''
+
+            # 1. Actix-web attributes: #[get("/items/{id}")]
+            for am in re.finditer(r'#\[(get|post|put|patch|delete)\s*\(\s*"([^"]*)"\s*\)\]', code, re.IGNORECASE):
+                meth = am.group(1).upper()
+                sub = am.group(2)
+                full = _join_path(scope_pfx, sub) if (scope_pfx and not sub.startswith(scope_pfx)) else _join_path('/', sub)
+                if f"{meth}:{full}" not in seen:
+                    seen.add(f"{meth}:{full}")
+                    eps.append({'method': meth, 'path': full, 'auth': False, 'permission': None,
+                                'description': _infer_desc(meth, full, name)})
+
+            # 2. Axum .route("/api/v1/users", get(list).post(create))
+            for rm in re.finditer(r'\.route\s*\(', code):
+                close_idx = _js_balanced_parens(code, rm.end() - 1)
+                inner = code[rm.end():close_idx - 1]
+                pm = re.match(r'\s*"([^"]*)"\s*,([\s\S]*)', inner)
+                if not pm:
+                    continue
+                ep_path, handlers = _join_path('/', pm.group(1)), pm.group(2)
+                methods = [m.upper() for m in re.findall(r'\b(get|post|put|patch|delete)\s*\(', handlers, re.IGNORECASE)]
+                for meth in methods or ['GET']:
+                    if f"{meth}:{ep_path}" not in seen:
+                        seen.add(f"{meth}:{ep_path}")
+                        eps.append({'method': meth, 'path': ep_path, 'auth': False, 'permission': None,
+                                    'description': _infer_desc(meth, ep_path, name)})
+
+            if eps:
+                bp = _common_path_prefix([e['path'] for e in eps])
+                for e in eps:
+                    rel_p = e['path'][len(bp):] if bp != '/' and e['path'].startswith(bp) else e['path']
+                    e['path'] = rel_p or '/'
+                modules.append({
+                    'id': mid, 'name': name, 'basePath': bp,
+                    'description': f"{name} Rust router — {len(eps)} endpoint(s)",
+                    'color': _color(mid, idx), 'icon': _icon(mid), 'files': [rel],
+                    'permissions': [], 'endpoints': eps,
+                })
+                idx += 1
     return modules
 
 def _gradle_includes(root):
@@ -1687,7 +2689,7 @@ def _scan_js_packages(root):
     for g in globs:
         for pkg_path in _glob.glob(os.path.join(root, g.rstrip('/'), 'package.json')):
             rel = os.path.relpath(os.path.dirname(pkg_path), root).replace('\\', '/')
-            if rel in ('.', '') or '/node_modules' in '/' + rel or rel.startswith(('.', 'node_modules', 'dist', 'build', 'docs')):
+            if rel in ('.', '') or '/node_modules' in '/' + rel or rel.startswith(('.', 'node_modules', 'dist', 'build', 'docs', 'arch-wiki', 'tests', 'test', '__tests__')):
                 continue
             if rel in found: continue
             try:
@@ -1762,8 +2764,26 @@ def _scan_workspaces(root):
         ws.append({'id':sub,'name':sub,'type':t,
             'description':f"{sub.title()} {'REST API' if t=='backend' else 'UI'}",
             'port':port,'entrypoint':f"{sub}/src/index.ts"})
-    return ws or [{'id':'api','name':'api','type':'backend',
-        'description':'Main REST API','port':3000,'entrypoint':'src/index.ts'}]
+    if ws:
+        return ws
+    # Single-app fallback: derive entrypoint from package.json "main" or existing files
+    default_entry = 'src/index.ts'
+    pkg_path = os.path.join(root, 'package.json')
+    if os.path.isfile(pkg_path):
+        try:
+            main_field = json.load(open(pkg_path, encoding='utf-8')).get('main')
+            if main_field and os.path.isfile(os.path.join(root, main_field)):
+                default_entry = main_field.replace('\\', '/')
+        except Exception:
+            pass
+    if not os.path.isfile(os.path.join(root, default_entry)):
+        default_entry = next(
+            (c for c in ('src/index.ts', 'src/main.ts', 'src/index.js', 'src/main.js', 'index.ts', 'index.js')
+             if os.path.isfile(os.path.join(root, c))),
+            default_entry
+        )
+    return [{'id':'api','name':'api','type':'backend',
+        'description':'Main REST API','port':3000,'entrypoint':default_entry}]
 
 def _scan_core_layer(root, fw, build_file=None):
     sec, mid, svc = [], [], []
@@ -1810,13 +2830,17 @@ def _scan_core_layer(root, fw, build_file=None):
         if 'helmet' in deps: sec.append({"name": "Helmet.js", "file": "package.json", "description": "HTTP security headers protection"})
         if 'cors' in deps: sec.append({"name": "CORS", "file": "package.json", "description": "Cross-Origin Resource Sharing restriction"})
         if 'jsonwebtoken' in deps or 'passport' in deps: sec.append({"name": "JWT / Passport Auth", "file": "package.json", "description": "Bearer token authentication & identity verification"})
-        if 'bcrypt' in deps or 'argon2' in deps: sec.append({"name": "Bcrypt / Argon2", "file": "package.json", "description": "Password hashing & credential verification"})
+        if 'bcrypt' in deps or 'bcryptjs' in deps or 'argon2' in deps: sec.append({"name": "Bcrypt / Argon2", "file": "package.json", "description": "Password hashing & credential verification"})
+        if 'express-rate-limit' in deps: sec.append({"name": "Rate Limiter", "file": "package.json", "description": "Request rate limiting to mitigate brute-force attacks"})
+        if 'xss-clean' in deps or 'express-mongo-sanitize' in deps: sec.append({"name": "Input Sanitization", "file": "package.json", "description": "XSS & NoSQL query injection sanitization"})
 
-        for r, _, fls in os.walk(root):
+        for r, dirs, fls in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'test', 'tests', '__tests__', 'arch-wiki')]
             norm_r = r.replace('\\', '/')
-            if any(x in norm_r for x in ['/node_modules/', '/dist/', '/build/', '/.git/', '/test/']): continue
-            for f in fls:
-                if not (f.endswith('.ts') or f.endswith('.js')): continue
+            for f in sorted(fls):
+                if not (f.endswith('.ts') or f.endswith('.js')) or f.endswith('.d.ts'): continue
+                if re.search(r'\.(?:test|spec)\.(?:ts|js)$', f): continue
+                if f in ('index.js', 'index.ts'): continue
                 rf = os.path.join(r, f)
                 rel = os.path.relpath(rf, root).replace('\\', '/')
                 txt = open(rf, encoding='utf-8', errors='ignore').read()
@@ -1935,7 +2959,7 @@ def _build_sys_diagram(modules, infrastructure):
             'subgraphs': subgraphs, 'edges': edges}
 
 
-def _build_data_flow(fw, core_layer):
+def _build_data_flow(fw, core_layer, db_name=None):
     """Build framework-aware requestPipeline and errorPipeline for dataFlow section."""
 
     # Pull scanned middleware/security names for step annotations
@@ -2024,16 +3048,22 @@ def _build_data_flow(fw, core_layer):
         tenant_note = "Request isolation enforced via dependency-injected database sessions and user-scoped queries."
 
     else:
-        # Express / NestJS / generic
+        # Express / NestJS / Fastify / Go / .NET / generic
+        is_mongo = (db_name or '').lower() in ('mongo', 'mongodb')
+        db_step = (
+            {"step": "ODM / driver executes MongoDB query", "detail": "Mongoose / MongoDB driver runs document query. Results serialized to JSON.", "coreRef": "services"}
+            if is_mongo else
+            {"step": "ORM / query builder executes database query", "detail": "Prisma / TypeORM / Knex / SQL driver runs query. Results mapped to domain objects.", "coreRef": "services"}
+        )
         pipeline = [
-            {"step": "HTTP request received by Node.js HTTP server", "detail": "Express / Fastify receives the raw request object."},
-            {"step": "Global middleware applied (Helmet, CORS, body-parser)", "detail": "Security headers set. Request body parsed to JSON.", "coreRef": "middleware"},
-            {"step": "Route matched — module router selected", "detail": "Express router tree traversed. Route parameters extracted."},
-            {"step": "Auth middleware runs — JWT Bearer token validated", "detail": "authenticateJWT / Passport strategy decodes token. 401 on failure.", "coreRef": "security"},
-            {"step": "Guard / RBAC check — role and permission verified", "detail": "authorizeRoles / NestJS Guards verify the user has the required permission. 403 on failure.", "coreRef": "security"},
+            {"step": "HTTP request received by application server", "detail": f"{fw.title() if fw and fw != 'unknown' else 'HTTP'} server receives the raw request."},
+            {"step": "Global middleware applied (security headers, CORS, body parsing)", "detail": "Security headers set. Request body parsed.", "coreRef": "middleware"},
+            {"step": "Route matched — module router/controller selected", "detail": "Router tree traversed. Route parameters extracted."},
+            {"step": "Auth middleware runs — JWT Bearer token validated", "detail": "Auth guard / strategy verifies token & revocation state. 401 on failure.", "coreRef": "security"},
+            {"step": "Guard / RBAC check — role and permission verified", "detail": "Role/permission guard checks caller authorization. 403 on failure.", "coreRef": "security"},
             {"step": "Controller / Route handler processes request", "detail": "Business logic executed. Service methods called.", "coreRef": "services"},
-            {"step": "ORM / query builder executes database query", "detail": "Prisma / TypeORM / Knex runs SQL. Results returned as objects.", "coreRef": "services"},
-            {"step": "JSON response returned to client", "detail": "res.json() sends serialized payload with appropriate HTTP status."}
+            db_step,
+            {"step": "JSON response returned to client", "detail": "Serialized payload returned with appropriate HTTP status."}
         ]
         error_pipeline = [
             "Unhandled error thrown in controller or service",
@@ -2233,11 +3263,17 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
 
     display_name = proj_name.replace('-',' ').replace('_',' ').title()
 
-    fw_info = {'express':{'language':'TypeScript','framework':'Express.js'},
+    fw_info = {'express':{'language':_js_language(root),'framework':'Express.js'},
                'nestjs': {'language':'TypeScript','framework':'NestJS'},
+               'fastify':{'language':_js_language(root),'framework':'Fastify'},
                'fastapi':{'language':'Python',    'framework':'FastAPI'},
                'django': {'language':'Python',    'framework':'Django'},
                'flask':  {'language':'Python',    'framework':'Flask'},
+               'go':     {'language':'Go',        'framework':'Go (Gin / Echo / Fiber)'},
+               'dotnet': {'language':'C#',        'framework':'ASP.NET Core'},
+               'laravel':{'language':'PHP',       'framework':'Laravel'},
+               'rails':  {'language':'Ruby',      'framework':'Ruby on Rails'},
+               'rust':   {'language':'Rust',      'framework':'Rust (Axum / Actix-web)'},
                'spring': {'language':'Java 17',   'framework':'Spring Boot'},
                'unknown':{'language':'TypeScript','framework':'Express.js'}}.get(fw,{'language':'TypeScript','framework':'Express.js'})
 
@@ -2256,10 +3292,28 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
     print(f"[arch-wiki] Docker: {len(infrastructure)} service(s)")
 
     # 4. Scan routes
-    if fw in ('express','nestjs','fastify'):
+    if fw == 'express':
         modules = _scan_express(root)
+    elif fw == 'nestjs':
+        modules = _scan_nestjs(root) or _scan_express(root)
+    elif fw == 'fastify':
+        modules = _scan_fastify(root) or _scan_express(root)
     elif fw == 'fastapi':
         modules = _scan_fastapi(root)
+    elif fw == 'django':
+        modules = _scan_django(root)
+    elif fw == 'flask':
+        modules = _scan_flask(root)
+    elif fw == 'go':
+        modules = _scan_go(root)
+    elif fw == 'dotnet':
+        modules = _scan_dotnet(root)
+    elif fw == 'laravel':
+        modules = _scan_laravel(root)
+    elif fw == 'rails':
+        modules = _scan_rails(root)
+    elif fw == 'rust':
+        modules = _scan_rust(root)
     elif fw in ('spring', 'java'):
         modules = _scan_java_spring(root)
     else:
@@ -2290,8 +3344,15 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
     else:
         sql_queries = _placeholder_sql(modules, fw)
 
-    db_name = next((s['image'].split(':')[0].split('/')[-1].title()
-                    for s in infrastructure if s['type']=='database'), 'PostgreSQL')
+    raw_db = next((s['image'].split(':')[0].split('/')[-1]
+                   for s in infrastructure if s['type']=='database'), 'PostgreSQL')
+    db_name = {'mongo': 'MongoDB', 'mongodb': 'MongoDB', 'mysql': 'MySQL', 'mariadb': 'MariaDB'}.get(raw_db.lower(), raw_db.title())
+
+    # Detect Swagger UI mount path from scanned Express modules if present
+    detected_swagger_ui = None
+    for m in modules:
+        if m.pop('_isSwaggerUi', False):
+            detected_swagger_ui = m.get('basePath')
 
     today = datetime.date.today().isoformat()
     total_ep_str = f"{total_ep}/{total_ep}"
@@ -2306,9 +3367,9 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
             swagger_meta = {'openapi': '3.0.0', 'servedAt': '/v2/api-docs', 'swaggerUi': '/swagger-ui/'}
         else:
             swagger_meta = {'openapi': '3.0.0', 'servedAt': 'not detected (add springdoc-openapi)', 'swaggerUi': None}
-    else:  # Express / NestJS / FastAPI keep the historical defaults
+    else:  # Express / NestJS / FastAPI keep the historical defaults unless Swagger UI route was detected
         local_url = 'http://localhost:3000'
-        swagger_meta = {'openapi': '3.0.0', 'servedAt': '/api/docs', 'swaggerUi': None}
+        swagger_meta = {'openapi': '3.0.0', 'servedAt': detected_swagger_ui or '/api/docs', 'swaggerUi': detected_swagger_ui}
 
     prerequisites = _scan_prerequisites(root, fw, infrastructure, workspaces, java_info)
 
@@ -2345,7 +3406,7 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
         "modules": modules,
         "systemEndpoints": _system_endpoints(fw, java_info),
         "coreLayer": core_layer,
-        "dataFlow": _build_data_flow(fw, core_layer),
+        "dataFlow": _build_data_flow(fw, core_layer, db_name=db_name),
         "permissions": permissions,
         "sqlQueries": sql_queries,
         "messaging": messaging
@@ -2482,6 +3543,46 @@ def _scan_prerequisites(root, fw, infrastructure, workspaces, java_info=None):
             "category": "runtime",
             "description": "Python runtime interpreter for backend API execution and virtual environments."
         })
+    elif fw == 'go':
+        tools.append({
+            "name": "Go",
+            "version": ">= 1.21",
+            "required": True,
+            "category": "runtime",
+            "description": "Go toolchain for compiling and running the backend service."
+        })
+    elif fw == 'dotnet':
+        tools.append({
+            "name": ".NET SDK",
+            "version": ">= 8.0",
+            "required": True,
+            "category": "runtime",
+            "description": ".NET SDK for building and running the ASP.NET Core API."
+        })
+    elif fw == 'laravel':
+        tools.append({
+            "name": "PHP & Composer",
+            "version": ">= 8.2",
+            "required": True,
+            "category": "runtime",
+            "description": "PHP runtime and Composer dependency manager for Laravel."
+        })
+    elif fw == 'rails':
+        tools.append({
+            "name": "Ruby & Bundler",
+            "version": ">= 3.2",
+            "required": True,
+            "category": "runtime",
+            "description": "Ruby runtime and Bundler for Ruby on Rails."
+        })
+    elif fw == 'rust':
+        tools.append({
+            "name": "Rust & Cargo",
+            "version": ">= 1.75",
+            "required": True,
+            "category": "runtime",
+            "description": "Rust toolchain and Cargo package manager for Axum / Actix-web."
+        })
     else:
         tools.append({
             "name": "Node.js",
@@ -2585,12 +3686,21 @@ def _scan_prerequisites(root, fw, infrastructure, workspaces, java_info=None):
         step_num += 1
 
     # Step 3: Install Package Dependencies
+    pkg_mgr = 'pnpm' if os.path.isfile(os.path.join(root, 'pnpm-lock.yaml')) else ('yarn' if os.path.isfile(os.path.join(root, 'yarn.lock')) else 'npm')
+    pkg_scripts = {}
     if fw in ('express', 'nestjs', 'fastify'):
+        pkg_path = os.path.join(root, 'package.json')
+        if os.path.isfile(pkg_path):
+            try:
+                pkg_scripts = json.load(open(pkg_path, encoding='utf-8')).get('scripts', {}) or {}
+            except Exception:
+                pass
+        install_cmd = {'pnpm': 'pnpm install', 'yarn': 'yarn install', 'npm': 'npm install'}[pkg_mgr]
         setup_steps.append({
             "step": step_num,
-            "title": "Install Workspace Dependencies",
-            "command": "npm install",
-            "description": "Install dependencies across backend API, shared libraries, and admin frontend."
+            "title": "Install Dependencies",
+            "command": install_cmd,
+            "description": "Install Node.js dependencies defined in package.json."
         })
     elif fw in ('spring', 'java'):
         setup_steps.append({
@@ -2625,23 +3735,48 @@ def _scan_prerequisites(root, fw, infrastructure, workspaces, java_info=None):
         else:
             mig_cmd = "# no Flyway/Liquibase detected — schema managed by JPA (spring.jpa.hibernate.ddl-auto)"
             mig_desc = "No migration tool detected — schema is managed by JPA/Hibernate at application start."
-    elif fw in ('express', 'nestjs'):
-        mig_cmd, mig_desc = "npm run db:migrate && npm run db:seed", "Execute database schema migrations and populate initial seed records."
+        setup_steps.append({
+            "step": step_num,
+            "title": "Run Schema Migrations & Database Seeds",
+            "command": mig_cmd,
+            "description": mig_desc
+        })
+        step_num += 1
+    elif fw in ('express', 'nestjs', 'fastify'):
+        run_pfx = {'pnpm': 'pnpm', 'yarn': 'yarn', 'npm': 'npm run'}[pkg_mgr]
+        mig_script = next((s for s in ('db:migrate', 'migrate', 'prisma:migrate') if s in pkg_scripts), None)
+        seed_script = next((s for s in ('db:seed', 'seed', 'prisma:seed') if s in pkg_scripts), None)
+        if mig_script or seed_script:
+            cmds = [f"{run_pfx} {s}" for s in (mig_script, seed_script) if s]
+            setup_steps.append({
+                "step": step_num,
+                "title": "Run Schema Migrations & Database Seeds",
+                "command": " && ".join(cmds),
+                "description": "Execute database schema migrations and populate initial seed records."
+            })
+            step_num += 1
     else:
-        mig_cmd, mig_desc = "alembic upgrade head", "Execute database schema migrations and populate initial seed records."
-    setup_steps.append({
-        "step": step_num,
-        "title": "Run Schema Migrations & Database Seeds",
-        "command": mig_cmd,
-        "description": mig_desc
-    })
-    step_num += 1
+        setup_steps.append({
+            "step": step_num,
+            "title": "Run Schema Migrations & Database Seeds",
+            "command": "alembic upgrade head",
+            "description": "Execute database schema migrations and populate initial seed records."
+        })
+        step_num += 1
 
     # Step 5: Boot Application Development Server
     if fw in ('spring', 'java'):
         run_cmd = "./gradlew bootRun" if gradle else "./mvnw spring-boot:run"
-    elif fw in ('express', 'nestjs'):
-        run_cmd = "npm run dev"
+    elif fw in ('express', 'nestjs', 'fastify'):
+        run_pfx = {'pnpm': 'pnpm', 'yarn': 'yarn', 'npm': 'npm run'}[pkg_mgr]
+        if 'dev' in pkg_scripts:
+            run_cmd = f"{run_pfx} dev"
+        elif 'start:dev' in pkg_scripts:
+            run_cmd = f"{run_pfx} start:dev"
+        elif 'start' in pkg_scripts:
+            run_cmd = f"{pkg_mgr} start"
+        else:
+            run_cmd = f"{run_pfx} dev"
     else:
         run_cmd = "uvicorn main:app --reload"
     setup_steps.append({
