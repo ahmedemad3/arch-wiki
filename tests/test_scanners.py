@@ -27,11 +27,112 @@ def test_express_detection_and_routes(build_html, fixture_project):
         ('POST', '/api/v1/users'), ('DELETE', '/api/v1/users/:id'),
     ])
     idx = endpoint_index(data)
+    assert idx[('POST', '/api/v1/auth/login')]['auth'] is False
+    assert idx[('GET', '/api/v1/auth/me')]['auth'] is True
     assert idx[('GET', '/api/v1/users/:id')]['permission'] == 'users:read'
-    assert data['permissions']['catalog'] == ['authenticated', 'users:delete', 'users:read', 'users:write']
+    assert data['permissions']['catalog'] == ['authenticated', 'public', 'users:delete', 'users:read', 'users:write']
     # Express keeps the placeholder SQL catalog (one entry per endpoint).
     assert len(data['sqlQueries']) == 7
     assert os.path.isfile(os.path.join(root, 'docs', 'architecture', 'architecture.json'))
+
+
+def test_express_commonjs_nested_routers_and_chained_routes(build_html, tmp_path):
+    """Express CommonJS boilerplate: *.route.js, nested sub-routers, router.route() chains, auth('perm'), @swagger."""
+    (tmp_path / 'package.json').write_text(json.dumps({
+        'name': 'node-express-app',
+        'version': '1.7.0',
+        'main': 'src/index.js',
+        'scripts': {'dev': 'nodemon src/index.js', 'start': 'node src/index.js'},
+        'dependencies': {'express': '^4.17.1', 'mongoose': '^5.7.7', 'bcryptjs': '^2.4.3', 'helmet': '^4.1.0'},
+    }))
+    (tmp_path / 'yarn.lock').write_text('# yarn lockfile\n')
+    (tmp_path / 'docker-compose.yml').write_text(
+        'version: "3"\nservices:\n  node-app:\n    build: .\n    ports: ["3000:3000"]\n    depends_on: [mongodb]\n'
+        '  mongodb:\n    image: mongo:4.2\n    ports: ["27017:27017"]\n'
+    )
+    src = tmp_path / 'src'
+    (src / 'routes' / 'v1').mkdir(parents=True)
+    (src / 'middlewares').mkdir(parents=True)
+    (src / 'services').mkdir(parents=True)
+    (tmp_path / 'tests' / 'unit' / 'middlewares').mkdir(parents=True)
+    (src / 'index.js').write_text('const app = require("./app"); app.listen(3000);\n')
+    (src / 'app.js').write_text(
+        'const express = require("express");\n'
+        'const routes = require("./routes/v1");\n'
+        'const app = express();\n'
+        'app.use("/v1", routes);\n'
+        'module.exports = app;\n'
+    )
+    (src / 'routes' / 'v1' / 'index.js').write_text(
+        'const express = require("express");\n'
+        'const authRoute = require("./auth.route");\n'
+        'const userRoute = require("./user.route");\n'
+        'const router = express.Router();\n'
+        'const defaultRoutes = [\n'
+        '  { path: "/auth", route: authRoute },\n'
+        '  { path: "/users", route: userRoute },\n'
+        '];\n'
+        'defaultRoutes.forEach((r) => router.use(r.path, r.route));\n'
+        'module.exports = router;\n'
+    )
+    (src / 'routes' / 'v1' / 'auth.route.js').write_text(
+        'const express = require("express");\n'
+        'const auth = require("../../middlewares/auth");\n'
+        'const router = express.Router();\n'
+        'router.post("/register", ctrl.register);\n'
+        'router.post("/send-verification-email", auth(), ctrl.sendVerificationEmail);\n'
+        '/* router.get("/commented-out", ctrl.noop); */\n'
+        'module.exports = router;\n'
+        '/**\n * @swagger\n * /auth/register:\n *   post:\n *     summary: Register as user\n */\n'
+    )
+    (src / 'routes' / 'v1' / 'user.route.js').write_text(
+        'const express = require("express");\n'
+        'const auth = require("../../middlewares/auth");\n'
+        'const router = express.Router();\n'
+        'router\n  .route("/")\n  .post(auth("manageUsers"), ctrl.createUser)\n  .get(auth("getUsers"), ctrl.getUsers);\n'
+        'router\n  .route("/:userId")\n  .get(auth("getUsers"), ctrl.getUser)\n  .patch(auth("manageUsers"), ctrl.updateUser)\n  .delete(auth("manageUsers"), ctrl.deleteUser);\n'
+        'module.exports = router;\n'
+    )
+    (src / 'middlewares' / 'auth.js').write_text('module.exports = () => (req, res, next) => next();\n')
+    (src / 'services' / 'user.service.js').write_text('module.exports = {};\n')
+    (src / 'services' / 'index.js').write_text('module.exports.userService = require("./user.service");\n')
+    (tmp_path / 'tests' / 'unit' / 'middlewares' / 'error.test.js').write_text('test("ok", () => {});\n')
+
+    data = build_html.init_architecture(str(tmp_path))
+
+    assert data['meta']['techStack']['language'] == 'JavaScript'
+    assert data['meta']['techStack']['framework'] == 'Express.js'
+    assert data['meta']['techStack']['database'] == 'MongoDB'
+    assert data['workspaces'][0]['entrypoint'] == 'src/index.js'
+
+    assert sorted(endpoints(data)) == sorted([
+        ('POST', '/v1/auth/register'),
+        ('POST', '/v1/auth/send-verification-email'),
+        ('POST', '/v1/users'),
+        ('GET', '/v1/users'),
+        ('GET', '/v1/users/:userId'),
+        ('PATCH', '/v1/users/:userId'),
+        ('DELETE', '/v1/users/:userId'),
+    ])
+    idx = endpoint_index(data)
+    assert idx[('POST', '/v1/auth/register')]['auth'] is False
+    assert idx[('POST', '/v1/auth/register')]['description'] == 'Register as user'
+    assert idx[('POST', '/v1/auth/send-verification-email')]['auth'] is True
+    assert idx[('POST', '/v1/users')]['permission'] == 'manageUsers'
+    assert idx[('GET', '/v1/users/:userId')]['permission'] == 'getUsers'
+    assert data['permissions']['catalog'] == ['authenticated', 'getUsers', 'manageUsers', 'public']
+
+    # Core layer excludes test files & barrel index.js
+    mid_names = [m['name'] for m in data['coreLayer']['middleware']]
+    svc_names = [s['name'] for s in data['coreLayer']['services']]
+    assert 'error.test' not in mid_names and 'error.test' not in svc_names
+    assert 'index' not in svc_names
+
+    # Prerequisites use yarn and skip bogus db:migrate
+    step_cmds = [s['command'] for s in data['prerequisites']['setupSteps']]
+    assert 'yarn install' in step_cmds
+    assert 'yarn dev' in step_cmds
+    assert not any('db:migrate' in c for c in step_cmds)
 
 
 def test_express_docker_block_style(build_html, fixture_project):
@@ -665,7 +766,7 @@ def test_compose_discovered_in_subfolders_and_merged(build_html, fixture_project
     with open(os.path.join(root, 'node_modules', 'x', 'docker-compose.yml'), 'w') as f:
         f.write('services:\n  junk:\n    image: junk\n')
 
-    files = [os.path.relpath(f, root) for f in build_html._find_compose_files(root)]
+    files = [os.path.relpath(f, root).replace('\\', '/') for f in build_html._find_compose_files(root)]
     assert files == ['docker-compose.test.yml', 'deployment/docker-compose.yml', 'deployment/docker-compose.override.yml']
 
     infra, diagram = build_html._scan_docker(root)
