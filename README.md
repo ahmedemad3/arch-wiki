@@ -161,9 +161,45 @@ Once installed, **you never need to run python scripts manually**. Simply open y
 
 The AI Assistant will autonomously:
 1. Copy the codebase scanner engine into `docs/architecture/build_html.py`.
-2. Scan Docker services (`docker-compose.yml`), API endpoints (`*.routes.ts`, `routers/*.py`), permissions, prerequisites, and SQL queries.
+2. Scan Docker services (`docker-compose.yml`), API endpoints, WebSockets/GraphQL/gRPC, permissions, prerequisites, messaging, schemas, and SQL/ORM queries.
 3. Create/Sync `docs/architecture/architecture.json`.
 4. Generate the interactive dashboard at `docs/architecture/architecture.html`.
+
+---
+
+## 💻 CLI Commands & Flags Reference
+
+You can also run `build_html.py` directly from your terminal or CI/CD pipeline (zero third-party dependencies required):
+
+| Command | Mode | What It Does | When to Use |
+| :--- | :--- | :--- | :--- |
+| `python docs/architecture/build_html.py --init` | **Fresh Init** | Scans the entire codebase from scratch, creates `docs/architecture/architecture.json`, and builds `architecture.html`. | First-time setup in a repository. |
+| `python docs/architecture/build_html.py --sync` | **Smart Sync (Non-Destructive)** | Re-scans the codebase and merges new/removed endpoints, Docker services, schemas, and queries while **preserving manual/AI enrichments** (custom descriptions, `adminPages`, linked `sqlQueries.endpoints`, custom schemas). | Every time you add/edit routes, services, or queries. |
+| `python docs/architecture/build_html.py --rescan` | **Force Rebuild** | Re-scans and overwrites `architecture.json` completely (discards manual edits outside `arch_overrides.py`). | When you want a clean slate reset. |
+| `python docs/architecture/build_html.py --check` | **CI Drift Gate (Read-Only)** | Runs an in-memory scan without modifying any file. Compares endpoints, Docker services, permissions, and messaging against `architecture.json`. Exits `0` if synced, or **`1` with a drift diff** if stale. | Pull Request checks in GitHub Actions / GitLab CI. |
+| `python docs/architecture/build_html.py` | **Render HTML Only** | Skips codebase scanning and re-renders `architecture.html` directly from the existing `architecture.json`. | After editing `architecture.json` manually. |
+| `python templates/build_html.py /path/to/repo --init` | **Target Path** | Scans a specific repository path instead of the current working directory. | Running `arch-wiki` from outside the target project. |
+
+### Optional Modifier Flags
+Can be combined with `--init`, `--sync`, `--rescan`, or `--check`:
+- **`--skip-overrides`** — Ignores `docs/architecture/arch_overrides.py` to inspect raw scanner output.
+- **`--placeholder-sql`** — Forces legacy per-endpoint placeholder SQL instead of real SQL/ORM extraction.
+
+### Example: GitHub Actions PR Drift Gate (`--check`)
+```yaml
+name: Architecture Drift Check
+on: [pull_request]
+jobs:
+  arch-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify architecture.json is in sync
+        run: python docs/architecture/build_html.py --check
+```
 
 ---
 
@@ -171,14 +207,15 @@ The AI Assistant will autonomously:
 
 ### Setup in Antigravity
 
-Copy `SKILL.md` into your Antigravity skills directory:
+Run `node bin/install.js` (recommended) or copy `SKILL.md` into your Antigravity skills directory:
 
 ```bash
-# Option A: Copy as a named skill
-cp arch-wiki/SKILL.md ~/.gemini/antigravity/skills/arch-wiki/SKILL.md
+# Recommended: auto-install to Antigravity, Claude Code, Cursor, Codex & OpenCode
+node bin/install.js
 
-# Option B: Use directly from any project folder
-# Just ensure the AI can access this SKILL.md file
+# Or manually copy to Antigravity Config Skills (primary)
+mkdir -p ~/.gemini/config/skills/arch-wiki
+cp arch-wiki/SKILL.md ~/.gemini/config/skills/arch-wiki/SKILL.md
 ```
 
 Then invoke it by referencing the skill in your prompt:
@@ -302,7 +339,9 @@ Includes a 1-click **📋 Copy to Clipboard** button directly on every endpoint 
 | `coreLayer` | Middleware, core services, guards |
 | `dataFlow` | Request pipeline steps (for the Request Pipeline view) |
 | `permissions` | RBAC catalog (slugs list + detailed endpoint/page mappings) |
-| `sqlQueries` | SQL query catalog with function, tables, purpose, endpoints |
+| `sqlQueries` | Real SQL/ORM query catalog (Java JPQL/Native/CTE, Prisma, Mongoose, TypeORM, SQLAlchemy, Django ORM) |
+| `messaging` | Async event topology: listeners & producers (Kafka, RabbitMQ, JMS, SQS, BullMQ, KafkaJS, Celery, FastStream) |
+| `realtimeAndRpc` | Non-REST protocols: WebSockets (FastAPI/NestJS/Socket.IO), GraphQL (SDL/decorators), and gRPC (`.proto`) |
 
 ---
 
@@ -402,6 +441,17 @@ Therefore, the next step is to measure **accuracy**, not just exploration reduct
 
 ---
 
+## 🚀 What's New in v2.0.0 & v2.1.0
+
+- **12 Frameworks Across 7 Languages:** Added dedicated scanners for **NestJS**, **Fastify**, **Django / DRF**, **Flask**, **Go (Gin/Echo/Fiber)**, **C# (ASP.NET Core & Minimal APIs)**, **PHP (Laravel)**, **Ruby on Rails**, and **Rust (Axum & Actix-web)** alongside Express.js, FastAPI, and Spring Boot.
+- **Non-Destructive Smart `--sync` Merge:** `--sync` now preserves custom AI/human enrichments in `architecture.json` (descriptions, `adminPages`, linked `sqlQueries.endpoints`, custom schemas) while merging new/removed code changes.
+- **Real SQL/ORM & Async Messaging Beyond Java:** Extracts Prisma, Mongoose, TypeORM, SQLAlchemy, Django ORM, and raw SQL queries, plus BullMQ, KafkaJS, RabbitMQ (`amqplib`), Celery, and FastStream listeners/producers.
+- **Real Data Schemas & Realtime/RPC Discovery:** Populates `swaggerSchemas.schemas` from OpenAPI/Swagger YAML/JSON, Prisma, Pydantic, and TypeScript DTOs, and discovers WebSockets, GraphQL, and gRPC (`.proto`) under `realtimeAndRpc`.
+- **CI Drift Gate (`--check`):** Read-only drift detection exiting `1` when code drifts from `architecture.json`.
+- **Multi-Harness Installer & Cross-Platform CI:** Updated `bin/install.js` for Antigravity (`~/.gemini/config/skills`), Claude Code, Cursor, Codex, and OpenCode, with **107 automated `pytest` tests** running on Linux & Windows (Python 3.11 & 3.12).
+
+---
+
 ## 🚀 What's New in v1.1.0
 
 Release **v1.1.0** represents a major architectural hardening release, bringing full enterprise **Spring Boot & Gradle Kotlin DSL (KTS)** support, AST-accurate lexer parsing, and robust real-world codebase discovery:
@@ -459,8 +509,8 @@ MIT — Use freely in any project.
 To extend or adapt this skill:
 
 1. Edit `SKILL.md` to add new sections or update instructions
-2. Edit `templates/build_html.py` to add new dashboard sections
-3. Update `templates/architecture.json` with new schema fields
+2. Edit `templates/build_html.py` to add new scanners or dashboard sections
+3. Run the full test suite (`pytest -v` — 107 tests)
 4. Update this `README.md`
 
 ---
