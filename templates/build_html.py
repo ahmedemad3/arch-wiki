@@ -2828,6 +2828,179 @@ def _scan_messaging_python(root):
 
     return {'listeners': listeners, 'producers': producers}
 
+def _scan_schemas(root, fw=None):
+    """Extract real data schemas from OpenAPI/Swagger specs, Prisma models, Pydantic BaseModel, and TS DTOs."""
+    schemas = []
+    seen = set()
+
+    def _add_schema(name, source, fields):
+        if not name or name in seen:
+            return
+        seen.add(name)
+        schemas.append({'name': name, 'source': source, 'fields': fields[:20]})
+
+    # 1. OpenAPI / Swagger YAML or JSON specs
+    openapi_candidates = [
+        'openapi.yaml', 'openapi.yml', 'openapi.json',
+        'swagger.yaml', 'swagger.yml', 'swagger.json',
+        'doc/API.yaml', 'docs/API.yaml', 'docs/openapi.yaml', 'src/docs/components.yml',
+    ]
+    for rel_cand in openapi_candidates:
+        fp = os.path.join(root, rel_cand)
+        if not os.path.isfile(fp):
+            continue
+        txt = _read(fp)
+        if fp.endswith('.json'):
+            try:
+                doc = json.loads(txt)
+                comp = (doc.get('components') or {}).get('schemas') or doc.get('definitions') or {}
+                for sname, sdef in comp.items():
+                    props = (sdef or {}).get('properties') or {}
+                    fields = [{'name': k, 'type': str((v or {}).get('type', 'object'))} for k, v in props.items()]
+                    _add_schema(sname, rel_cand, fields)
+            except Exception:
+                pass
+        elif _yaml is not None:
+            try:
+                doc = _yaml.safe_load(txt) or {}
+                comp = (doc.get('components') or {}).get('schemas') or doc.get('schemas') or {}
+                if isinstance(comp, dict):
+                    for sname, sdef in comp.items():
+                        props = (sdef or {}).get('properties') or {} if isinstance(sdef, dict) else {}
+                        fields = [{'name': k, 'type': str((v or {}).get('type', 'object'))} for k, v in props.items() if isinstance(v, dict)]
+                        _add_schema(sname, rel_cand, fields)
+            except Exception:
+                pass
+        else:
+            # Regex fallback without PyYAML
+            m_sec = re.search(r'^\s*schemas:\s*\n([\s\S]+)', txt, re.MULTILINE)
+            if m_sec:
+                for sm in re.finditer(r'^    ([A-Za-z_]\w*):\s*$', m_sec.group(1), re.MULTILINE):
+                    _add_schema(sm.group(1), rel_cand, [])
+
+    # 2. Prisma schema.prisma
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'tests', 'test', 'arch-wiki')]
+        for f in fls:
+            if f.endswith('.prisma'):
+                fp = os.path.join(r, f)
+                rel = os.path.relpath(fp, root).replace('\\', '/')
+                code = _js_strip_comments(_read(fp))
+                for mm in re.finditer(r'\bmodel\s+([A-Z]\w*)\s*\{([^}]*)\}', code):
+                    fields = []
+                    for ln in mm.group(2).splitlines():
+                        fm = re.match(r'^\s*([a-zA-Z_]\w*)\s+([A-Za-z_][\w\[\]?]*)', ln)
+                        if fm and not fm.group(1).startswith('@@'):
+                            fields.append({'name': fm.group(1), 'type': fm.group(2)})
+                    _add_schema(mm.group(1), rel, fields)
+
+    # 3. Python Pydantic BaseModel & TypeScript DTOs/Schemas
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', '__pycache__', 'venv', '.venv', 'tests', 'test', '__tests__', 'arch-wiki')]
+        for f in sorted(fls):
+            fp = os.path.join(r, f)
+            rel = os.path.relpath(fp, root).replace('\\', '/')
+            if f.endswith('.py') and not f.startswith('test_'):
+                code = _py_strip_comments(_read(fp))
+                if 'BaseModel' not in code:
+                    continue
+                for cm in re.finditer(r'^class\s+([A-Z]\w*)\s*\([^)]*BaseModel[^)]*\)\s*:\s*\n((?:[ \t]+.*\n?)*)', code, re.MULTILINE):
+                    fields = []
+                    for ln in cm.group(2).splitlines():
+                        fm = re.match(r'^[ \t]+([a-zA-Z_]\w*)\s*:\s*([^=\n#]+)', ln)
+                        if fm and not fm.group(1).startswith('_'):
+                            fields.append({'name': fm.group(1), 'type': fm.group(2).strip()})
+                    _add_schema(cm.group(1), rel, fields)
+            elif re.search(r'\.(?:dto|schema|model)\.(?:ts)$', f) and not f.endswith('.d.ts'):
+                code = _js_strip_comments(_read(fp))
+                for dm in re.finditer(r'\bexport\s+(?:interface|class)\s+([A-Z]\w*)[^{]*\{([^}]*)\}', code):
+                    fields = []
+                    for ln in dm.group(2).splitlines():
+                        fm = re.match(r'^\s*(?:readonly\s+)?([a-zA-Z_]\w*)\??\s*:\s*([^;=\n]+)', ln)
+                        if fm:
+                            fields.append({'name': fm.group(1), 'type': fm.group(2).strip()})
+                    _add_schema(dm.group(1), rel, fields)
+
+    return schemas[:40]
+
+
+def _scan_realtime_and_rpc(root):
+    """Extract WebSocket endpoints, GraphQL operations, and gRPC service RPCs."""
+    websockets, graphql_ops, grpc_rpcs = [], [], []
+    seen_ws, seen_gql, seen_grpc = set(), set(), set()
+
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', 'target', 'vendor', '.git', '__pycache__', 'venv', '.venv', 'tests', 'test', '__tests__', 'arch-wiki')]
+        for f in sorted(fls):
+            fp = os.path.join(r, f)
+            rel = os.path.relpath(fp, root).replace('\\', '/')
+
+            # 1. gRPC *.proto files
+            if f.endswith('.proto'):
+                code = _js_strip_comments(_read(fp))
+                for sm in re.finditer(r'\bservice\s+([A-Za-z_]\w*)\s*\{([^}]*)\}', code):
+                    svc_name, body = sm.group(1), sm.group(2)
+                    for rm in re.finditer(r'\brpc\s+([A-Za-z_]\w*)\s*\(\s*(stream\s+)?([A-Za-z_][\w.]*)\s*\)\s*returns\s*\(\s*(stream\s+)?([A-Za-z_][\w.]*)\s*\)', body):
+                        key = (svc_name, rm.group(1))
+                        if key in seen_grpc:
+                            continue
+                        seen_grpc.add(key)
+                        grpc_rpcs.append({
+                            'service': svc_name, 'method': rm.group(1),
+                            'request': ('stream ' if rm.group(2) else '') + rm.group(3),
+                            'response': ('stream ' if rm.group(4) else '') + rm.group(5),
+                            'file': rel,
+                        })
+                continue
+
+            # 2. GraphQL SDL (*.graphql / *.gql)
+            if f.endswith(('.graphql', '.gql')):
+                code = _py_strip_comments(_read(fp))
+                for tm in re.finditer(r'\btype\s+(Query|Mutation|Subscription)\s*\{([^}]*)\}', code):
+                    op_type, body = tm.group(1), tm.group(2)
+                    for ln in body.splitlines():
+                        fm = re.match(r'^\s*([a-zA-Z_]\w*)\s*(?:\([^)]*\))?\s*:\s*([^\s#]+)', ln)
+                        if fm:
+                            key = (op_type, fm.group(1))
+                            if key not in seen_gql:
+                                seen_gql.add(key)
+                                graphql_ops.append({'operation': op_type, 'name': fm.group(1), 'returnType': fm.group(2), 'file': rel})
+                continue
+
+            # 3. Python WebSockets (FastAPI @router.websocket / @app.websocket)
+            if f.endswith('.py') and not f.startswith('test_'):
+                code = _py_strip_comments(_read(fp))
+                for wm in re.finditer(r'@(?:router|app|api)\.websocket\s*\(\s*[\'"]([^\'"]+)[\'"]', code):
+                    key = ('ws', wm.group(1))
+                    if key not in seen_ws:
+                        seen_ws.add(key)
+                        websockets.append({'protocol': 'websocket', 'eventOrPath': wm.group(1), 'framework': 'FastAPI', 'file': rel})
+                continue
+
+            # 4. JS/TS WebSockets (NestJS @SubscribeMessage, Socket.IO .on) & GraphQL decorators
+            if f.endswith(('.ts', '.js', '.mjs', '.cjs')) and not f.endswith('.d.ts') and not re.search(r'\.(?:test|spec)\.', f):
+                code = _js_strip_comments(_read(fp))
+                for nm in re.finditer(r'@SubscribeMessage\s*\(\s*[\'"]([^\'"]+)[\'"]\s*\)', code):
+                    key = ('nest-ws', nm.group(1))
+                    if key not in seen_ws:
+                        seen_ws.add(key)
+                        websockets.append({'protocol': 'websocket', 'eventOrPath': nm.group(1), 'framework': 'NestJS', 'file': rel})
+                for sio in re.finditer(r'\b(?:socket|io)\.on\s*\(\s*[\'"]([^\'"]+)[\'"]', code):
+                    ev = sio.group(1)
+                    if ev in ('connection', 'connect', 'disconnect', 'error', 'close', 'message'):
+                        continue
+                    key = ('socketio', ev)
+                    if key not in seen_ws:
+                        seen_ws.add(key)
+                        websockets.append({'protocol': 'websocket', 'eventOrPath': ev, 'framework': 'Socket.IO', 'file': rel})
+                for gm in re.finditer(r'@(Query|Mutation|Subscription)\s*\([^)]*\)\s*(?:async\s+)?([a-zA-Z_]\w*)\s*\(', code):
+                    key = (gm.group(1), gm.group(2))
+                    if key not in seen_gql:
+                        seen_gql.add(key)
+                        graphql_ops.append({'operation': gm.group(1), 'name': gm.group(2), 'returnType': 'unknown', 'file': rel})
+
+    return {'websockets': websockets, 'graphql': graphql_ops, 'grpc': grpc_rpcs}
+
 def _js_package_type(pkg, rel):
     deps = {}
     for k in ('dependencies', 'devDependencies', 'peerDependencies'):
@@ -3576,6 +3749,9 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
 
     prerequisites = _scan_prerequisites(root, fw, infrastructure, workspaces, java_info)
 
+    schemas = _scan_schemas(root, fw)
+    realtime_rpc = _scan_realtime_and_rpc(root)
+
     scaffold = {
         "meta": {
             "displayName": display_name,
@@ -3604,7 +3780,7 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
                 {"url": local_url, "description": "Local Development Server"},
                 {"url": f"https://api.{display_name.lower().replace(' ','-')}.com", "description": "Production"}
             ],
-            "schemas": []
+            "schemas": schemas
         },
         "modules": modules,
         "systemEndpoints": _system_endpoints(fw, java_info),
@@ -3612,7 +3788,8 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
         "dataFlow": _build_data_flow(fw, core_layer, db_name=db_name),
         "permissions": permissions,
         "sqlQueries": sql_queries,
-        "messaging": messaging
+        "messaging": messaging,
+        "realtimeAndRpc": realtime_rpc
     }
 
     if skip_overrides:
@@ -3678,6 +3855,80 @@ def check_architecture(target_root=None, placeholder_sql=False, skip_overrides=F
         diffs.append(f"~ Messaging count changed: {old_msg} -> {new_msg}")
 
     return (len(diffs) == 0), diffs
+
+
+def sync_architecture(target_root=None, placeholder_sql=False, skip_overrides=False):
+    """Non-destructive Smart Sync (--sync): re-scans codebase and preserves AI/human enrichments
+    in existing docs/architecture/architecture.json (custom descriptions, linked SQL endpoints,
+    custom adminPages, and manually added Swagger schemas)."""
+    root = target_root or os.getcwd()
+    arch_dir = os.path.join(root, 'docs', 'architecture') if os.path.basename(root) != 'architecture' else root
+    json_path = os.path.join(arch_dir, 'architecture.json')
+    if not os.path.isfile(json_path):
+        return init_architecture(root, placeholder_sql=placeholder_sql, skip_overrides=skip_overrides, write_file=True)
+
+    existing = json.load(open(json_path, encoding='utf-8'))
+    fresh = init_architecture(root, placeholder_sql=placeholder_sql, skip_overrides=skip_overrides, write_file=False)
+
+    # 1. Preserve custom meta.description if user/AI enriched it
+    old_meta_desc = (existing.get('meta') or {}).get('description', '')
+    if old_meta_desc and not old_meta_desc.endswith('Architecture & API Map') and not old_meta_desc.endswith('REST API'):
+        fresh['meta']['description'] = old_meta_desc
+
+    # 2. Preserve custom module & endpoint descriptions and endpoint.pages
+    old_mods = {m.get('id'): m for m in existing.get('modules', []) if m.get('id')}
+    for mod in fresh.get('modules', []):
+        om = old_mods.get(mod.get('id'))
+        if not om:
+            continue
+        old_mdesc = om.get('description', '')
+        if old_mdesc and not re.search(r'— \d+ endpoint\(s\)$', old_mdesc):
+            mod['description'] = old_mdesc
+        old_eps = {(e.get('method'), e.get('path')): e for e in om.get('endpoints', [])}
+        for ep in mod.get('endpoints', []):
+            oe = old_eps.get((ep.get('method'), ep.get('path')))
+            if not oe:
+                continue
+            default_desc = _infer_desc(ep.get('method', 'GET'), ep.get('path', '/'), mod.get('name', ''))
+            if oe.get('description') and oe['description'] != default_desc and ep.get('description') == default_desc:
+                ep['description'] = oe['description']
+            if oe.get('pages') and not ep.get('pages'):
+                ep['pages'] = list(oe['pages'])
+
+    # 3. Preserve custom permission adminPages
+    old_perms = {d.get('slug'): d for d in (existing.get('permissions') or {}).get('details', [])}
+    for pd in (fresh.get('permissions') or {}).get('details', []):
+        op = old_perms.get(pd.get('slug'))
+        if not op:
+            continue
+        old_pages = op.get('adminPages') or []
+        if old_pages and not all(p in ('Public Access', 'Authenticated User Access') or p.endswith(' Management') for p in old_pages):
+            pd['adminPages'] = list(old_pages)
+
+    # 4. Preserve hand-linked sqlQueries.endpoints & enriched purpose
+    old_sql = {(q.get('file'), q.get('function')): q for q in existing.get('sqlQueries', [])}
+    for q in fresh.get('sqlQueries', []):
+        oq = old_sql.get((q.get('file'), q.get('function')))
+        if not oq:
+            continue
+        if oq.get('endpoints') and not q.get('endpoints'):
+            q['endpoints'] = list(oq['endpoints'])
+        if oq.get('purpose') and q.get('purpose') and oq['purpose'] != q['purpose']:
+            q['purpose'] = oq['purpose']
+
+    # 5. Merge manually added swaggerSchemas.schemas
+    fresh_schemas = (fresh.get('swaggerSchemas') or {}).get('schemas', [])
+    fresh_names = {s.get('name') for s in fresh_schemas if isinstance(s, dict)}
+    for s in (existing.get('swaggerSchemas') or {}).get('schemas', []):
+        if isinstance(s, dict) and s.get('name') and s['name'] not in fresh_names:
+            fresh_schemas.append(s)
+            fresh_names.add(s['name'])
+    fresh['swaggerSchemas']['schemas'] = fresh_schemas
+
+    with open(json_path, 'w', encoding='utf-8') as f:
+        json.dump(fresh, f, indent=2)
+    print(f"[arch-wiki] Smart-synced architecture.json (preserved enrichments) -> {json_path}")
+    return fresh
 
 
 def _placeholder_sql(modules, fw):
@@ -6624,9 +6875,13 @@ if __name__ == '__main__':
         print("[arch-wiki] Run with --sync to update docs/architecture/architecture.json.")
         sys.exit(1)
 
-    if '--init' in sys.argv or '--rescan' in sys.argv or '--sync' in sys.argv or not has_json:
+    if '--sync' in sys.argv and has_json:
+        print(f"[arch-wiki] Smart-syncing codebase changes with architecture.json at {json_path}...")
+        data = sync_architecture(target_path, placeholder_sql='--placeholder-sql' in sys.argv,
+                                 skip_overrides='--skip-overrides' in sys.argv)
+    elif '--init' in sys.argv or '--rescan' in sys.argv or '--sync' in sys.argv or not has_json:
         if has_json:
-            print(f"[arch-wiki] Syncing codebase changes with architecture.json at {json_path}...")
+            print(f"[arch-wiki] Re-initializing architecture.json at {json_path}...")
         else:
             print(f"[arch-wiki] Initializing fresh architecture manifest at {json_path}...")
         data = init_architecture(target_path, placeholder_sql='--placeholder-sql' in sys.argv,
