@@ -2,7 +2,7 @@
 
 > **Framework-agnostic architecture documentation skill** — Automatically sync your API modules, endpoints, Docker topology, SQL queries, permissions, and Swagger spec into a beautiful interactive HTML dashboard.
 
-[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](https://github.com/ahmedemad3/arch-wiki/releases)
+[![Version](https://img.shields.io/badge/version-2.1.0-blue.svg)](https://github.com/ahmedemad3/arch-wiki/releases)
 [![Works with Antigravity](https://img.shields.io/badge/Antigravity-✓-blue)](#setup-in-antigravity)
 [![Works with Claude Code](https://img.shields.io/badge/Claude_Code-✓-orange)](#setup-in-claude-code--cursor)
 [![Works with Cursor](https://img.shields.io/badge/Cursor-✓-purple)](#setup-in-claude-code--cursor)
@@ -66,12 +66,14 @@ Beyond serving as an interactive dashboard, `architecture.json` acts as a **mach
 | **Ruby** | **Ruby on Rails** | `Gemfile` detection, `config/routes.rb`, nested `namespace`/`scope`, `resources` (including `only:`), and explicit HTTP verbs |
 | **Rust** | **Axum / Actix-web** | `Cargo.toml` detection, Axum `.route(..., get().post())` chains & Actix-web `#[get]`/`#[post]` attributes + `web::scope(...)` |
 
-> **Built-in Production Capabilities (v2):**
+> **Built-in Production Capabilities (v2.1):**
+> - **Non-Destructive Smart `--sync` Merge:** Re-scans your codebase and merges new/removed endpoints, Docker services, and queries while **preserving AI/human enrichments** (custom descriptions, `adminPages`, linked SQL endpoints, and custom schemas). Use `--init` / `--rescan` for a full clean rebuild.
+> - **Real Data Schema Extraction (`swaggerSchemas.schemas`):** Automatically extracts request/response models from **OpenAPI/Swagger YAML & JSON** (`openapi.yaml`, `doc/API.yaml`, `swagger.json`), **Prisma** (`schema.prisma`), **Pydantic `BaseModel`**, and **TypeScript DTOs** (`*.dto.ts`, `*.schema.ts`).
+> - **Realtime & RPC Protocol Discovery (`realtimeAndRpc`):** Extracts **WebSockets** (FastAPI `@*.websocket`, NestJS `@SubscribeMessage`, Socket.IO), **GraphQL** (`*.graphql`/`*.gql` SDL + `@Query`/`@Mutation`/`@Subscription`), and **gRPC** (`*.proto` `service { rpc ... }`).
 > - **Real SQL & ORM Extraction:** Extracts actual queries from Java (`@Query`, JPQL, Native SQL, CTEs), Node.js (**Prisma**, **Mongoose**, **TypeORM**, raw `pool.query`), and Python (**SQLAlchemy**, **Django ORM**, raw `execute`) — with graceful fallback to placeholders when none are present.
 > - **Multi-Language Async Messaging Topology:** Detects listeners and producers across Java (**Kafka**, **RabbitMQ**, **JMS**, **SQS**), Node.js (**BullMQ**, **KafkaJS**, **amqplib**), and Python (**Celery**, **FastStream**).
-> - **Framework-Native OpenAPI & Port Defaults:** Automatically configures local server ports and OpenAPI/Swagger endpoints per framework (e.g., Django/Laravel `:8000`, .NET/Flask `:5000`, Go/Rust `:8080`, Springdoc 3.1.0).
-> - **CI Drift Gate (`--check`):** Run `python docs/architecture/build_html.py --check` in CI/CD to fail PRs (`exit 1`) if endpoints, Docker services, permissions, or messaging handlers drift from committed `architecture.json` (strictly read-only).
-> - **Clean Hygiene & Cross-Platform CI:** Automatically excludes `node_modules/`, `dist/`, `build/`, `target/`, `vendor/`, `tests/`, `*.test.*`, `*.spec.*`, and nested `arch-wiki/` folders; verified by **104 automated `pytest` tests** across Linux & Windows (Python 3.11 & 3.12).
+> - **Framework-Native OpenAPI & Port Defaults & CI Drift Gate (`--check`):** Configures per-framework ports/OpenAPI paths and provides a strictly read-only `--check` flag (`exit 1` on drift) for GitHub Actions PR gates.
+> - **Multi-Harness Installer (`bin/install.js`) & Cross-Platform CI:** Installs cleanly into Antigravity (`~/.gemini/config/skills` + legacy), Claude Code, Cursor, Codex, and OpenCode; verified by **107 automated `pytest` tests** across Linux & Windows (Python 3.11 & 3.12).
 
 ---
 
