@@ -66,32 +66,33 @@ If the project needs scanner corrections, also copy `templates/arch_overrides.ex
   ```
   *Scans project root metadata (`package.json`), Docker topology (`docker-compose.yml`), and API routes to create `architecture.json` and generate `architecture.html`.*
 
-  Framework detection looks for `pom.xml`, `build.gradle` **or `build.gradle.kts` / `settings.gradle.kts`**
-  (Spring Boot, Maven or Gradle incl. Kotlin DSL), then `package.json` (Express / NestJS / Fastify),
-  then Python manifests (FastAPI / Django / Flask). For Java projects the Java and Spring Boot
-  versions in `meta.techStack` are read from the build file (toolchain / `sourceCompatibility` /
-  `<java.version>`, Spring Boot plugin or parent version, `gradle/libs.versions.toml`), and Gradle
-  sub-projects from `settings.gradle(.kts)` become `workspaces`.
+  Framework detection automatically supports **12 frameworks across 7 languages**:
+  - **JavaScript / TypeScript:** Express.js (CommonJS/ESM, nested routers, `router.route()` chains, `@swagger`), NestJS (`@Controller`, `@UseGuards`, `@Roles`), Fastify (`.register(..., { prefix })`)
+  - **Python:** FastAPI (`APIRouter`, per-route `Depends`, `summary=`), Django / DRF (`urls.py`, `router.register`), Flask (`Blueprint`, `@bp.route`)
+  - **Java / Kotlin:** Spring Boot (Maven `pom.xml`, Gradle Groovy & Kotlin DSL `build.gradle.kts`, `gradle/libs.versions.toml`, multi-module `settings.gradle.kts`)
+  - **Go:** Gin / Echo / Fiber (`go.mod`, `r.Group(...)`)
+  - **C# (.NET):** ASP.NET Core (`*.csproj`, `[ApiController]`/`[Route]`/`[Http*]`, Minimal APIs)
+  - **PHP:** Laravel (`composer.json`, `routes/api.php`, `Route::prefix()->middleware()->group()`, `apiResource`)
+  - **Ruby:** Ruby on Rails (`Gemfile`, `config/routes.rb`, `namespace`, `resources`)
+  - **Rust:** Axum & Actix-web (`Cargo.toml`, `.route()`, `#[get]`/`#[post]`, `web::scope`)
 
 - **Incremental Sync (After Adding Features / Endpoints / Queries):**
   ```bash
   python docs/architecture/build_html.py --sync
   ```
-  *Re-scans codebase for new endpoints, permissions, and SQL queries, updates `architecture.json`, and rebuilds `architecture.html`.*
+  *Re-scans codebase for new endpoints, permissions, messaging, and SQL/ORM queries, updates `architecture.json`, and rebuilds `architecture.html`.*
 
-- **SQL catalog for Java / Spring projects:** `sqlQueries` is extracted from the sources —
-  `@Query` / `@NativeQuery` / `@NamedQuery` (JPQL vs `nativeQuery = true`), Java text blocks,
-  and `"…" + "…"` string chains that start with `SELECT` / `INSERT` / `UPDATE` / `DELETE` /
-  `WITH` / `MERGE` (JdbcTemplate, EntityManager, …). Each query is attributed to its enclosing
-  class and method (`function`), gets a `queryType` of `jpql` | `native` | `sql`, and its
-  `tables` from `FROM` / `JOIN` / `INTO` / `UPDATE`. `endpoints` is left empty rather than
-  guessed — fill it by hand or through the override hook when you know the mapping.
-  The legacy behaviour (one templated statement per endpoint, referencing guessed table names)
-  is available with:
+- **CI Drift Gate (`--check` Mode — Read-Only):**
   ```bash
-  python docs/architecture/build_html.py --init --placeholder-sql
+  python docs/architecture/build_html.py --check
   ```
-  Express / NestJS / FastAPI projects keep the placeholder catalog unchanged.
+  *Runs an in-memory scan and compares endpoints, Docker services, permissions, and messaging counts against committed `docs/architecture/architecture.json`. Exits `0` if in sync, or `1` with a drift summary for GitHub Actions PR gates.*
+
+- **Real SQL / ORM & Async Messaging Extraction:**
+  - **Java / Spring:** `@Query`, `@NativeQuery`, `@NamedQuery`, text blocks, JDBC string chains, plus `@KafkaListener`/`@RabbitListener`/`@JmsListener`/`@SqsListener` & template producers.
+  - **Node.js / TypeScript:** Prisma (`prisma.<model>.*`), Mongoose (`Model.find/create/...`), TypeORM (`createQueryBuilder`), raw SQL (`pool.query`), plus BullMQ (`Worker`/`Queue`), KafkaJS (`subscribe`/`send`), and RabbitMQ (`amqplib`).
+  - **Python:** SQLAlchemy (`select`/`session.query`), Django ORM (`Model.objects.*`), raw SQL (`execute`/`text`), plus Celery (`@shared_task`/`.delay()`) and FastStream (`@broker.subscriber`/`.publish()`).
+  - Falls back gracefully to placeholder SQL when no real queries are present, or force legacy placeholders via `--placeholder-sql`.
 
 > [!NOTE]
 > The codebase scanner automatically excludes build artifacts (`dist/`, `build/`, `node_modules/`)
