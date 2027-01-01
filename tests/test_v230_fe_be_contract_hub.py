@@ -164,6 +164,25 @@ export class ItemsService {
     assert len(hub['pages']) == 2
     assert len(hub['unassigned']) == 1
 
+    # Verify generated inline JavaScript parses cleanly (if Node.js is available)
+    import re as _re, shutil, subprocess, tempfile
+    node = shutil.which('node')
+    if node:
+        for m in _re.finditer(r'<script([^>]*)>([\s\S]*?)</script>', page_html):
+            attrs, body = m.group(1), m.group(2)
+            if 'src=' in attrs or 'application/json' in attrs or 'text/plain' in attrs or 'mermaid' in attrs.lower():
+                continue
+            if not body.strip():
+                continue
+            with tempfile.NamedTemporaryFile('w', suffix='.js', encoding='utf-8', delete=False) as tf:
+                tf.write(body)
+                js_path = tf.name
+            try:
+                res = subprocess.run([node, '--check', js_path], capture_output=True, text=True)
+                assert res.returncode == 0, f'Generated JS SyntaxError:\n{res.stderr}'
+            finally:
+                os.unlink(js_path)
+
 
 def test_vue_screen_two_hop_store_service_linking_and_mismatch(build_html, tmp_path):
     """Vue routes.ts -> SongsScreen.vue -> songStore.ts -> songService.ts -> Laravel API + query mismatch."""

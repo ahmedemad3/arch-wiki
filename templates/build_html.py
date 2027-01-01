@@ -8288,11 +8288,29 @@ flowchart TD
         if (btn) btn.classList.add('active');
         feApplyFilter();
     }}
+    function feJumpFromBtn(btn) {{
+        if (!btn) return;
+        feJumpToEndpoint(btn.getAttribute('data-m'), btn.getAttribute('data-p'));
+    }}
+    function feToggleExtra(btn) {{
+        if (!btn) return;
+        var el = document.getElementById(btn.getAttribute('data-target'));
+        if (!el) return;
+        var cnt = btn.getAttribute('data-count') || '';
+        var open = el.style.display === 'flex';
+        el.style.display = open ? 'none' : 'flex';
+        btn.textContent = open ? ('Show ' + cnt + ' more API calls') : 'Collapse extra API calls';
+    }}
     function feJumpToEndpoint(method, bePath) {{
         var norm = function(s) {{ return String(s || '').replace(/\\/+/g, '/').replace(/\\/+$/, '') || '/'; }};
         var targetM = String(method || 'GET').toUpperCase();
         var targetP = norm(bePath);
-        var modBtn = document.querySelector('.nav-btn[onclick*="showTab(\'modules\'"]');
+        var modBtn = null;
+        var navBtns = document.querySelectorAll('.nav-btn');
+        for (var n = 0; n < navBtns.length; n++) {{
+            var oc = navBtns[n].getAttribute('onclick') || '';
+            if (oc.indexOf('modules') !== -1) {{ modBtn = navBtns[n]; break; }}
+        }}
         showTab('modules', modBtn);
         setTimeout(function() {{
             var eps = document.querySelectorAll('#sec-modules .clickable-ep');
@@ -8335,7 +8353,7 @@ flowchart TD
             metaParts.push('<span class="fe-meta-item"><strong>Query:</strong><code>' + escHtml(qTxt) + '</code></span>');
         }}
         if (bodyFe.length || bodyBe) {{
-            var bTxt = (bodyFe.length ? 'FE:{' + bodyFe.join(',') + '}' : '') + (bodyFe.length && bodyBe ? ' | ' : '') + (bodyBe ? 'BE:' + bodyBe : '');
+            var bTxt = (bodyFe.length ? 'FE:' + String.fromCharCode(123) + bodyFe.join(',') + String.fromCharCode(125) : '') + (bodyFe.length && bodyBe ? ' | ' : '') + (bodyBe ? 'BE:' + bodyBe : '');
             metaParts.push('<span class="fe-meta-item"><strong>Body:</strong><code>' + escHtml(bTxt) + '</code></span>');
         }}
         if (resFe || resBe) {{
@@ -8346,7 +8364,7 @@ flowchart TD
         var mismatchHtml = (ep.mismatches && ep.mismatches.length)
             ? '<div class="fe-mismatch-note">⚠ ' + escHtml(ep.mismatches.join(' · ')) + '</div>' : '';
         var jumpBtn = beUrl
-            ? '<button class="fe-jump-btn" onclick="feJumpToEndpoint(\'' + escHtml(m) + '\', \'' + escHtml(beUrl) + '\')">↗ Module</button>' : '';
+            ? '<button class="fe-jump-btn" data-m="' + escHtml(m) + '" data-p="' + escHtml(beUrl) + '" onclick="feJumpFromBtn(this)">↗ Module</button>' : '';
         var feSide = feRoutePath ? escHtml(feRoutePath) + ' → ' + escHtml(ep.fePath || '') : escHtml(ep.fePath || '');
         var beSide = beUrl
             ? '<span class="fe-be-url">' + escHtml(beUrl) + '</span>'
@@ -8378,7 +8396,7 @@ flowchart TD
         var headRows = eps.slice(0, CAP).map(function(ep) {{ return feCallRowHtml(ep, ''); }}).join('');
         var extraRows = eps.length > CAP
             ? '<div id="feExtra_' + idx + '" style="display:none; flex-direction:column; gap:10px;">' + eps.slice(CAP).map(function(ep) {{ return feCallRowHtml(ep, ''); }}).join('') + '</div>' +
-              '<button class="fe-toggle-btn" onclick="var e=document.getElementById(\'feExtra_' + idx + '\'); var open=e.style.display===\'flex\'; e.style.display=open?\'none\':\'flex\'; this.textContent=open?\'Show ' + (eps.length - CAP) + ' more API calls\':\'Collapse extra API calls\';">Show ' + (eps.length - CAP) + ' more API calls</button>'
+              '<button class="fe-toggle-btn" data-target="feExtra_' + idx + '" data-count="' + (eps.length - CAP) + '" onclick="feToggleExtra(this)">Show ' + (eps.length - CAP) + ' more API calls</button>'
             : '';
         var body = eps.length ? (headRows + extraRows) : '<p class="card-desc" style="margin:0;">No direct Backend API calls linked to this page.</p>';
         return '<div class="fe-card status-' + st + '">' +
