@@ -347,37 +347,41 @@ Includes a 1-click **📋 Copy to Clipboard** button directly on every endpoint 
 
 ## Framework Compatibility
 
-The skill is designed to work with **any backend framework**. The AI adapts the source file scanning paths based on your stack:
+The skill is designed to work with **any backend framework**. The built-in scanner automatically inspects routes, schemas, messaging, and queries across all 12 supported frameworks:
 
-| Framework | Route Files | Repository/Query Files |
+| Framework | Route / Entrypoint Files | Query / Schema / Messaging Files |
 |---|---|---|
-| **Express / NestJS** | `src/modules/<name>/<name>.routes.ts` | `src/modules/<name>/<name>.repository.ts` |
-| **FastAPI** | `app/routers/<name>.py` | `app/crud/<name>.py` |
-| **Django** | `<app>/urls.py` + `views.py` | `<app>/models.py` |
-| **Rails** | `config/routes.rb` + `app/controllers/` | `app/models/` |
-| **Laravel** | `routes/api.php` + `app/Http/Controllers/` | `app/Models/` |
-| **Spring Boot** | `src/.../controller/` | `src/.../repository/` |
-| **Go (Gin/Echo)** | `internal/handler/` | `internal/repository/` |
+| **Express / NestJS / Fastify** | `src/routes/**`, `*.routes.ts/js`, `*.controller.ts` | Prisma (`schema.prisma`), Mongoose, TypeORM, `*.dto.ts`, BullMQ, KafkaJS, `amqplib` |
+| **FastAPI** | `app/routers/*.py`, `main.py` | SQLAlchemy, Pydantic `BaseModel`, Celery, FastStream, `@*.websocket` |
+| **Django / DRF** | `<app>/urls.py`, `views.py` | `<app>/models.py` (`Model.objects.*`), Celery |
+| **Flask** | `app.py`, `blueprints/*.py` | SQLAlchemy, raw SQL, Celery |
+| **Spring Boot (Java/Kotlin)** | `src/.../controller/*.java` | `@Query`/JPQL/Native SQL repositories, Kafka/RabbitMQ/JMS/SQS |
+| **Go (Gin / Echo / Fiber)** | `cmd/`, `internal/handler/*.go`, `main.go` | `go.mod`, router groups (`r.Group`) |
+| **C# (ASP.NET Core)** | `Controllers/*Controller.cs`, `Program.cs` | `*.csproj`, `[Authorize]`, Minimal APIs |
+| **PHP (Laravel)** | `routes/api.php`, `routes/web.php` | `composer.json`, `Route::apiResource`, `auth:sanctum` / `can:` |
+| **Ruby on Rails** | `config/routes.rb` | `Gemfile`, `namespace`, `resources` |
+| **Rust (Axum / Actix-web)** | `src/**/*.rs` | `Cargo.toml`, `.route()`, `#[get]`/`#[post]`, `web::scope` |
 
 ---
 
-## Dashboard Screenshots
+## Dashboard Sections
 
-The generated `architecture.html` includes 11 navigation sections:
+The generated `architecture.html` includes **13 interactive sections** (plus 1-click PDF Export):
 
 | Section | Description |
 |---|---|
-| 📌 **Overview** | Stats cards + workspace list + system endpoints |
-| 📋 **Prerequisites** | Developer tools, database runtimes, & step-by-step setup commands |
-| 📦 **API Modules** | Searchable module cards with all endpoints & 1-click Senior Developer AI analysis prompt modals |
+| 📌 **Overview** | Stats cards, monorepo workspace list, & system/Actuator endpoints |
+| 📋 **Prerequisites** | Framework-specific runtimes, database/cache tools, & step-by-step setup commands (`npm`/`yarn`/`pnpm`, Gradle/Maven, etc.) |
+| 📦 **API Modules** | Searchable module cards with all REST endpoints, auth badges, & 1-click Senior Developer AI analysis prompt modals |
 | 🏗️ **System Architecture** | Mermaid component diagram with pan/zoom toolbar & hand cursor |
-| 🐋 **Docker Topology** | Mermaid container dependency graph with pan/zoom toolbar & hand cursor |
-| ⚡ **Swagger & OpenAPI** | Live Swagger UI (Dark Theme), API catalog with cURL snippets, & OpenAPI JSON spec |
-| 🔐 **Permissions & Scopes** | RBAC catalog, system scope fallbacks (authenticated/public), & scope-to-endpoint mapping |
-| 🗃️ **SQL Queries** | Query catalog with SQL syntax highlighting |
-| 🖥️ **Infrastructure** | Docker service cards with feature tags |
-| 🛡️ **Core Layer** | Middleware and core service documentation |
-| 🔄 **Request Pipeline** | Step-by-step request flow visualization |
+| 🐋 **Docker Topology** | Multi-file Mermaid container dependency graph (solid `depends_on` + env-inferred edges + dashed optional profiles) |
+| 📨 **Async Messaging** | Event-driven topology showing listeners & producers (Kafka, RabbitMQ, JMS, SQS, BullMQ, KafkaJS, Celery, FastStream) |
+| ⚡ **Swagger & OpenAPI** | Live Swagger UI (Dark Theme), API catalog with cURL snippets, OpenAPI 3.0/3.1 JSON spec, & extracted DTO/Prisma/Pydantic schemas |
+| 🔐 **Permissions & Scopes** | RBAC catalog, SpEL object-level security indicators, system scope fallbacks (`authenticated`/`public`), & scope-to-endpoint mapping |
+| 🗃️ **SQL & ORM Queries** | Real extracted SQL/JPQL/ORM query catalog (Java, Prisma, Mongoose, TypeORM, SQLAlchemy, Django ORM) with syntax highlighting |
+| 🖥️ **Infrastructure** | Docker service cards with ports, images, & profile tags |
+| 🛡️ **Core Layer** | Security packages, middleware/guards, & core service documentation |
+| 🔄 **Request Pipeline** | Framework- & DB-aware step-by-step request and error pipeline visualization |
 | 📄 **PDF Export** | 1-click PDF generator that forces pre-rendering of diagrams, Swagger views, and scope mappings |
 
 
