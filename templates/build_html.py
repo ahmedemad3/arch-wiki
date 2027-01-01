@@ -1075,8 +1075,35 @@ def _py_strip_comments(txt):
         out.append(line[:cut] + ('\n' if cut < len(line) and line.endswith('\n') else ''))
     return ''.join(out)
 
+def _nest_roles(args):
+    """Role/permission names from @Roles(...) args: string literals and Enum.member identifiers."""
+    out = re.findall(r"['\"]([^'\"]+)['\"]", args)
+    out += re.findall(r'\b[A-Za-z_]\w*\.([A-Za-z_]\w*)\b', re.sub(r"['\"][^'\"]*['\"]", '', args))
+    return out
+
+def _nest_global_config(root):
+    """(global_prefix, versioning_enabled, default_version) from main.ts bootstrap."""
+    prefix, versioning, default_ver = '', False, None
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'test', 'tests', '__tests__', 'arch-wiki')]
+        for f in fls:
+            if f in ('main.ts', 'main.js', 'app.ts') :
+                code = _js_strip_comments(_read(os.path.join(r, f)))
+                pm = re.search(r"setGlobalPrefix\s*\(\s*['\"]([^'\"]+)['\"]", code)
+                if pm:
+                    prefix = pm.group(1).strip('/')
+                if 'enableVersioning' in code:
+                    versioning = True
+                    dm = re.search(r"defaultVersion\s*:\s*['\"]([^'\"]+)['\"]", code)
+                    if dm:
+                        default_ver = dm.group(1)
+                if prefix or versioning:
+                    return prefix, versioning, default_ver
+    return prefix, versioning, default_ver
+
 def _scan_nestjs(root):
     """Scan NestJS @Controller / @Get|@Post|@Put|@Patch|@Delete / @UseGuards / @Roles decorators."""
+    g_prefix, g_versioning, g_default_ver = _nest_global_config(root)
     files = []
     for r, dirs, fls in os.walk(root):
         dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'test', 'tests', '__tests__', 'arch-wiki')]
@@ -1094,15 +1121,21 @@ def _scan_nestjs(root):
         if not cm:
             continue
         c_args = cm.group(1)
-        path_m = re.search(r"(?:path\s*:\s*)?['\"]([^'\"]*)['\"]", c_args)
-        base_path = _join_path('/', path_m.group(1)) if path_m else '/'
+        path_m = re.search(r"(?:path\s*:\s*)?['\"]([^'\"]*)['\"]", c_args) if not re.search(r'version\s*:', c_args) or re.search(r'path\s*:', c_args) else None
+        ctrl_path = path_m.group(1) if path_m else ''
+        ver_m = re.search(r"version\s*:\s*['\"]?([\w.]+)['\"]?", c_args)
+        version = (ver_m.group(1) if ver_m else None) or (g_default_ver if g_versioning else None)
+        ver_seg = ''
+        if version:
+            ver_seg = version if str(version).startswith('v') else f"v{version}"
+        base_path = _join_path(_join_path(g_prefix, ver_seg), ctrl_path) if (g_prefix or ver_seg or ctrl_path) else '/'
 
         class_pos = code.find('class ', cm.end())
         header = code[:class_pos] if class_pos != -1 else code[:cm.end() + 200]
         class_auth = bool(re.search(r'@UseGuards\s*\(', header))
         class_roles = []
         for rm in re.finditer(r'@(?:Roles|Permissions)\s*\(([^)]*)\)', header):
-            class_roles.extend(re.findall(r"['\"]([^'\"]+)['\"]", rm.group(1)))
+            class_roles.extend(_nest_roles(rm.group(1)))
 
         body = code[class_pos:] if class_pos != -1 else code[cm.end():]
         eps, seen = [], set()
@@ -1137,7 +1170,7 @@ def _scan_nestjs(root):
             is_public = bool(re.search(r'@Public\s*\(', local))
             m_roles = []
             for rm in re.finditer(r'@(?:Roles|Permissions)\s*\(([^)]*)\)', local):
-                m_roles.extend(re.findall(r"['\"]([^'\"]+)['\"]", rm.group(1)))
+                m_roles.extend(_nest_roles(rm.group(1)))
             roles = m_roles or class_roles
             auth = False if is_public else bool(class_auth or re.search(r'@UseGuards\s*\(', local) or roles)
             perm = ' | '.join(dict.fromkeys(roles)) if roles else None
@@ -1147,6 +1180,11 @@ def _scan_nestjs(root):
             eps.append({'method': method, 'path': ep_path, 'auth': auth, 'permission': perm, 'description': desc})
 
         if eps:
+            used_ids = {m['id'] for m in modules}
+            if mid in used_ids:
+                parent = os.path.basename(os.path.dirname(rf)).lower().replace('-', '_')
+                mid = f"{mid}_{parent}" if parent and f"{mid}_{parent}" not in used_ids else f"{mid}_{len(used_ids)}"
+                name = f"{name} ({parent.replace('_', ' ').title()})" if parent else name
             modules.append({
                 'id': mid, 'name': name, 'basePath': base_path,
                 'description': f"{name} controller — {len(eps)} endpoint(s)",
@@ -1237,6 +1275,7 @@ def _scan_fastify(root):
 
 def _scan_fastapi(root):
     app_prefixes = {}
+    mounted_no_prefix = set()
     for r, _, fls in os.walk(root):
         norm_r = r.replace('\\', '/')
         if any(x in norm_r for x in ['/__pycache__/', '/venv/', '/.git/', '/tests/', '/test/', '/node_modules/', '/arch-wiki/']):
@@ -1245,10 +1284,21 @@ def _scan_fastapi(root):
             if f.endswith('.py'):
                 fp = os.path.join(r, f)
                 txt = _py_strip_comments(_read(fp))
-                for m in re.finditer(r"include_router\s*\(\s*(\w+)\s*,[\s\S]*?prefix=['\"]([^'\"]+)['\"]", txt):
-                    router_var, pfx = m.group(1), m.group(2)
-                    key = router_var.replace('_router', '').replace('router', '').lower()
-                    app_prefixes[key] = pfx
+                for m in re.finditer(r"include_router\s*\(", txt):
+                    close_idx = _js_balanced_parens(txt, m.end() - 1)
+                    if close_idx <= m.end():
+                        continue
+                    call_args = txt[m.end():close_idx - 1]
+                    vm = re.match(r"\s*([\w.]+)", call_args)
+                    if not vm:
+                        continue
+                    ref = vm.group(1)
+                    key = (ref.split('.')[0] if '.' in ref else ref.replace('_router', '').replace('router', '')).lower()
+                    pm = re.search(r"prefix\s*=\s*['\"]([^'\"]+)['\"]", call_args)
+                    if pm:
+                        app_prefixes[key] = pm.group(1)
+                    else:
+                        mounted_no_prefix.add(key)
 
     route_files = []
     for r, _, files in os.walk(root):
@@ -1269,8 +1319,16 @@ def _scan_fastapi(root):
         name = raw.replace('_', ' ').title()
         mid = raw.lower().replace('-', '_')
 
-        pm = re.search(r"APIRouter\([\s\S]*?prefix=['\"]([^'\"]+)['\"]", txt)
-        bp = pm.group(1) if pm else app_prefixes.get(mid, f"/api/{raw.replace('_', '-')}")
+        pm = re.search(r"APIRouter\(([^)]*)\)", txt)
+        bp_m = re.search(r"prefix\s*=\s*['\"]([^'\"]+)['\"]", pm.group(1)) if pm else None
+        if bp_m:
+            bp = bp_m.group(1)
+        elif mid in app_prefixes:
+            bp = app_prefixes[mid]
+        elif mid in mounted_no_prefix:
+            bp = '/'
+        else:
+            bp = f"/api/{raw.replace('_', '-')}"
         router_deps = bool(re.search(r"APIRouter\([\s\S]*?dependencies\s*=", txt))
 
         eps = []
@@ -1428,9 +1486,9 @@ def _scan_go(root):
     modules = []
     idx = 0
     for r, dirs, fls in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in ('vendor', '.git', 'node_modules', 'arch-wiki')]
+        dirs[:] = [d for d in dirs if d not in _GENERATED_DIRS and d not in ('tests', 'test')]
         for f in sorted(fls):
-            if not f.endswith('.go') or f.endswith('_test.go'):
+            if not f.endswith('.go') or f.endswith('_test.go') or _is_generated_file(f):
                 continue
             rf = os.path.join(r, f)
             code = _js_strip_comments(_read(rf))
@@ -1532,108 +1590,474 @@ def _scan_dotnet(root):
                 idx += 1
     return modules
 
+# ---------------------------------------------------------------------------
+# GENERATED-CODE HYGIENE — protobuf / codegen output must never be scanned as source
+# ---------------------------------------------------------------------------
+_GENERATED_FILE_RE = re.compile(
+    r'(?:\.pb(?:\.gw)?\.go|_grpc\.pb\.go|\.connect\.go|_pb2(?:_grpc)?\.py|_pb\.(?:js|ts)|_grpc_pb\.(?:js|ts)|'
+    r'\.generated\.\w+|\.min\.(?:js|css)|\.designer\.cs|\.g\.cs)$', re.IGNORECASE)
+_GENERATED_DIRS = {'gen', 'generated', '__generated__', 'node_modules', 'vendor', 'target', 'dist', 'build',
+                   'bin', 'obj', '.git', '.idea', '.next', '.nuxt', '.angular', 'coverage', 'arch-wiki'}
+
+def _is_generated_file(name):
+    return bool(_GENERATED_FILE_RE.search(name))
+
+def _match_brace(s, open_idx):
+    """Index just past the '}' matching s[open_idx]=='{' (string-aware: "..." and '...')."""
+    depth, i, n = 0, open_idx, len(s)
+    while i < n:
+        c = s[i]
+        if c in ('"', "'"):
+            q = c
+            i += 1
+            while i < n and s[i] != q:
+                if s[i] == '\\':
+                    i += 1
+                i += 1
+        elif c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+# ---------------------------------------------------------------------------
+# PROTOBUF / gRPC-GATEWAY PARSER (service { rpc ... { option (google.api.http) = {...} } })
+# ---------------------------------------------------------------------------
+
+def _proto_leading_comment(raw, pos):
+    """Contiguous `//` comment lines immediately above the line containing raw[pos]."""
+    line_start = raw.rfind('\n', 0, pos) + 1
+    lines = raw[:line_start].splitlines()
+    out = []
+    for ln in reversed(lines):
+        s = ln.strip()
+        if s.startswith('//'):
+            out.append(s.lstrip('/').strip())
+        else:
+            break
+    return ' '.join(reversed(out)).strip()
+
+def _proto_services(raw):
+    """[(service_name, [rpc dict])] with request/response/stream flags, http bindings and comments."""
+    code = _js_strip_comments(raw)
+    services = []
+    for sm in re.finditer(r'\bservice\s+([A-Za-z_]\w*)\s*\{', code):
+        end = _match_brace(code, sm.end() - 1)
+        body = code[sm.end():end - 1]
+        base = sm.end()
+        rpcs = []
+        for rm in re.finditer(r'\brpc\s+([A-Za-z_]\w*)\s*\(\s*(stream\s+)?([\w.]+)\s*\)\s*returns\s*\(\s*(stream\s+)?([\w.]+)\s*\)\s*(;|\{)', body):
+            opts = ''
+            if rm.group(6) == '{':
+                e = _match_brace(body, rm.end() - 1)
+                opts = body[rm.end():e - 1]
+            http = [(h.group(1).upper(), h.group(2))
+                    for h in re.finditer(r'\b(get|post|put|patch|delete)\s*:\s*"([^"]+)"', opts)]
+            rpcs.append({
+                'name': rm.group(1),
+                'request': ('stream ' if rm.group(2) else '') + rm.group(3),
+                'response': ('stream ' if rm.group(4) else '') + rm.group(5),
+                'http': http,
+                'comment': _proto_leading_comment(raw, base + rm.start()),
+            })
+        services.append((sm.group(1), rpcs))
+    return services
+
+def _strip_blocks(body, opener_re):
+    """Remove nested `message X {...}` / `enum X {...}` blocks from a message body."""
+    out, pos = [], 0
+    for m in re.finditer(opener_re, body):
+        if m.start() < pos:
+            continue
+        out.append(body[pos:m.start()])
+        pos = _match_brace(body, m.end() - 1)
+    out.append(body[pos:])
+    return ''.join(out)
+
+def _proto_messages(raw):
+    """[(message_name, [{name, type}])] for every message (nested ones included)."""
+    code = _js_strip_comments(raw)
+    msgs = []
+    for mm in re.finditer(r'\bmessage\s+([A-Za-z_]\w*)\s*\{', code):
+        end = _match_brace(code, mm.end() - 1)
+        body = _strip_blocks(code[mm.end():end - 1], r'\b(?:message|enum)\s+[A-Za-z_]\w*\s*\{')
+        fields = []
+        for fm in re.finditer(r'^\s*(repeated\s+|optional\s+)?([A-Za-z_][\w.]*)\s+([a-z_]\w*)\s*=\s*\d+', body, re.MULTILINE):
+            if fm.group(2) in ('option', 'reserved', 'oneof', 'returns', 'rpc'):
+                continue
+            t = fm.group(2) + ('[]' if (fm.group(1) or '').strip() == 'repeated' else '')
+            fields.append({'name': fm.group(3), 'type': t})
+        msgs.append((mm.group(1), fields))
+    return msgs
+
+def _camel_words(name):
+    return re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', name)
+
+def _scan_proto_http_modules(root):
+    """REST endpoints declared via google.api.http (gRPC-Gateway / Connect) in *.proto files."""
+    modules, idx = [], 0
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _GENERATED_DIRS]
+        for f in sorted(fls):
+            if not f.endswith('.proto'):
+                continue
+            fp = os.path.join(r, f)
+            raw = _read(fp)
+            if 'google.api.http' not in raw:
+                continue
+            rel = os.path.relpath(fp, root).replace('\\', '/')
+            for svc, rpcs in _proto_services(raw):
+                eps, seen = [], set()
+                for rpc in rpcs:
+                    for meth, path in rpc['http']:
+                        norm = re.sub(r'\{(\w+)=[^}]*\}', r'{\1}', path)
+                        full = _join_path('/', norm)
+                        if f"{meth}:{full}" in seen:
+                            continue
+                        seen.add(f"{meth}:{full}")
+                        low = rpc['comment'].lower()
+                        eps.append({
+                            'method': meth, 'path': full, 'auth': 'public' not in low, 'permission': None,
+                            'description': (rpc['comment'].split('. ')[0] if rpc['comment'] else _camel_words(rpc['name'])),
+                            'handler': f"{svc}.{rpc['name']}",
+                        })
+                if not eps:
+                    continue
+                bp = _common_path_prefix([e['path'] for e in eps])
+                for e in eps:
+                    rp = e['path'][len(bp):] if bp != '/' and e['path'].startswith(bp) else e['path']
+                    e['path'] = rp or '/'
+                title = _camel_words(svc)
+                mid = re.sub(r'[^a-z0-9]+', '_', svc.lower()).strip('_')
+                modules.append({
+                    'id': mid, 'name': title, 'basePath': bp,
+                    'description': f"{title} (gRPC-Gateway) — {len(eps)} endpoint(s)",
+                    'color': _color(mid, idx), 'icon': _icon(mid.replace('_service', '')), 'files': [rel],
+                    'permissions': [], 'endpoints': eps,
+                })
+                idx += 1
+    return modules
+
+# ---------------------------------------------------------------------------
+# LARAVEL — statement-level route parser (multi-line chains, nested groups, apiResource only/except)
+# ---------------------------------------------------------------------------
+
+def _laravel_statement_end(code, start):
+    i, n, depth = start, len(code), 0
+    while i < n:
+        c = code[i]
+        if c in ('"', "'"):
+            q = c
+            i += 1
+            while i < n and code[i] != q:
+                if code[i] == '\\':
+                    i += 1
+                i += 1
+        elif c in '([{':
+            depth += 1
+        elif c in ')]}':
+            depth -= 1
+            if depth < 0:
+                return i
+        elif c == ';' and depth <= 0:
+            return i + 1
+        i += 1
+    return n
+
+def _laravel_ctx(header, ctx):
+    pfx, auth, perms = ctx['prefix'], ctx['auth'], list(ctx['perms'])
+    for pm in re.finditer(r"prefix\s*\(\s*['\"]([^'\"]*)['\"]\s*\)|['\"]prefix['\"]\s*=>\s*['\"]([^'\"]*)['\"]", header):
+        pfx = _join_path(pfx, pm.group(1) or pm.group(2) or '')
+    for mm in re.finditer(r"middleware\s*\(([^)]*)\)|['\"]middleware['\"]\s*=>\s*(\[[^\]]*\]|['\"][^'\"]*['\"])", header):
+        for lit in re.findall(r"['\"]([^'\"]+)['\"]", mm.group(1) or mm.group(2) or ''):
+            if lit == 'auth' or lit.startswith('auth:') or lit in ('sanctum', 'jwt.auth', 'auth.basic'):
+                auth = True
+            pm2 = re.match(r'(?:can|role|permission|ability):(.+)$', lit)
+            if pm2 and pm2.group(1) not in perms:
+                perms.append(pm2.group(1))
+    return {'prefix': pfx, 'auth': auth, 'perms': perms}
+
+_LARAVEL_RESOURCE_ACTIONS = [('index', 'GET', ''), ('store', 'POST', ''), ('show', 'GET', '/{id}'),
+                             ('update', 'PUT', '/{id}'), ('destroy', 'DELETE', '/{id}')]
+
+def _laravel_resource_paths(res):
+    """'albums.songs' -> '/albums/{album}/songs' with '{id}' for the terminal param."""
+    parts = [p for p in res.strip('/').split('.') if p]
+    segs = []
+    for i, p in enumerate(parts):
+        segs.append(p)
+        if i < len(parts) - 1:
+            segs.append('{' + (p[:-1] if p.endswith('s') and len(p) > 1 else p) + '}')
+    return '/' + '/'.join(segs), '{id}'
+
+def _laravel_parse(code, ctx, out):
+    pos = 0
+    rx = re.compile(r'\bRoute::')
+    while True:
+        m = rx.search(code, pos)
+        if not m:
+            break
+        end = _laravel_statement_end(code, m.start())
+        stmt = code[m.start():end]
+        pos = max(end, m.end())
+
+        gm = re.search(r'->\s*group\s*\(', stmt) or re.match(r'Route::group\s*\(', stmt)
+        if gm:
+            open_p = gm.end() - 1
+            close_p = _js_balanced_parens(stmt, open_p)
+            if close_p <= open_p:
+                continue
+            inner = stmt[open_p + 1:close_p - 1]
+            # closure body = first '{' at bracket depth 0 (string-aware)
+            depth, body_open, j, n_in = 0, -1, 0, len(inner)
+            while j < n_in:
+                ch = inner[j]
+                if ch in ('"', "'"):
+                    q = ch
+                    j += 1
+                    while j < n_in and inner[j] != q:
+                        if inner[j] == '\\':
+                            j += 1
+                        j += 1
+                elif ch in '([':
+                    depth += 1
+                elif ch in ')]':
+                    depth -= 1
+                elif ch == '{' and depth == 0:
+                    body_open = j
+                    break
+                j += 1
+            if body_open == -1:
+                continue
+            header = stmt[:gm.start()] if gm.group(0).startswith('->') else inner[:body_open]
+            body = inner[body_open + 1:_match_brace(inner, body_open) - 1]
+            _laravel_parse(body, _laravel_ctx(header, ctx), out)
+            continue
+
+        cur = _laravel_ctx(stmt, ctx)
+        rm = re.match(r"Route::(apiResource|resource)\s*\(\s*['\"]([^'\"]+)['\"]", stmt)
+        if rm:
+            base, param = _laravel_resource_paths(rm.group(2))
+            only = re.search(r"->\s*only\s*\(\s*\[([^\]]*)\]", stmt)
+            exc = re.search(r"->\s*except\s*\(\s*\[([^\]]*)\]", stmt)
+            allowed = None
+            if only:
+                allowed = set(re.findall(r"['\"](\w+)['\"]", only.group(1)))
+            for act, meth, sub in _LARAVEL_RESOURCE_ACTIONS:
+                if allowed is not None and act not in allowed:
+                    continue
+                if exc and act in set(re.findall(r"['\"](\w+)['\"]", exc.group(1))):
+                    continue
+                out.append((meth, _join_path(cur['prefix'], base + sub.replace('{id}', param)), cur))
+            continue
+        dm = re.match(r"Route::(get|post|put|patch|delete|any)\s*\(\s*['\"]([^'\"]*)['\"]", stmt, re.IGNORECASE)
+        if dm:
+            meth = 'GET' if dm.group(1).lower() == 'any' else dm.group(1).upper()
+            out.append((meth, _join_path(cur['prefix'], dm.group(2)), cur))
+            continue
+        mm = re.match(r"Route::match\s*\(\s*\[([^\]]*)\]\s*,\s*['\"]([^'\"]*)['\"]", stmt, re.IGNORECASE)
+        if mm:
+            for meth in re.findall(r"['\"](\w+)['\"]", mm.group(1)):
+                out.append((meth.upper(), _join_path(cur['prefix'], mm.group(2)), cur))
+
 def _scan_laravel(root):
-    """Scan PHP / Laravel routes/api.php & routes/web.php (Route::prefix, middleware, group, apiResource, get/post/...)."""
+    """Scan Laravel routes/*.php into one module per API resource (first path segment)."""
     route_files = []
     for r, dirs, fls in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in ('vendor', 'node_modules', '.git', 'storage', 'tests', 'arch-wiki')]
+        dirs[:] = [d for d in dirs if d not in _GENERATED_DIRS and d not in ('storage', 'tests', 'test')]
         if os.path.basename(r) == 'routes':
             for f in sorted(fls):
-                if f in ('api.php', 'web.php') or f.endswith('.php'):
+                if f.endswith('.php') and f not in ('console.php', 'channels.php'):
                     route_files.append(os.path.join(r, f))
 
-    modules = []
-    for idx, rf in enumerate(route_files):
-        raw_txt = _read(rf)
-        # Strip //, /* */, and # comments
-        code = _py_strip_comments(_js_strip_comments(raw_txt))
+    groups = {}   # key -> {'files': [], 'eps': []}
+    order = []
+    for rf in route_files:
+        code = _py_strip_comments(_js_strip_comments(_read(rf)))
         rel = os.path.relpath(rf, root).replace('\\', '/')
-        fn = os.path.basename(rf)
-        default_pfx = '/api' if fn == 'api.php' else ''
-        raw = fn[:-4]
-        mid = raw.lower().replace('-', '_')
-        name = raw.replace('_', ' ').title()
+        default_pfx = '/api' if os.path.basename(rf) == 'api.php' else ''
+        found = []
+        _laravel_parse(code, {'prefix': default_pfx, 'auth': False, 'perms': []}, found)
+        for meth, full, cur in found:
+            segs = [s for s in full.split('/') if s]
+            while segs and (segs[0] == 'api' or re.fullmatch(r'v\d+', segs[0])):
+                segs = segs[1:]
+            key = segs[0] if segs and not segs[0].startswith('{') else 'root'
+            if key not in groups:
+                groups[key] = {'files': [], 'eps': [], 'seen': set()}
+                order.append(key)
+            g = groups[key]
+            if rel not in g['files']:
+                g['files'].append(rel)
+            if f"{meth}:{full}" in g['seen']:
+                continue
+            g['seen'].add(f"{meth}:{full}")
+            perm = ' | '.join(cur['perms']) if cur['perms'] else None
+            g['eps'].append({'method': meth, 'path': full, 'auth': bool(cur['auth'] or perm), 'permission': perm,
+                             'description': ''})
 
-        eps, seen = [], set()
-        # Track nested Route::...->group(function () { ... }) scopes by brace depth
-        group_stack = []  # [(brace_depth_after_open, prefix, auth, perms)]
-        depth = 0
-        lines = code.splitlines()
-        for line in lines:
-            # Detect group header opening on this line
-            if '->group' in line or 'Route::group' in line:
-                g_pfx = ''
-                pm = re.search(r"prefix\s*\(\s*['\"]([^'\"]+)['\"]\s*\)|['\"]prefix['\"]\s*=>\s*['\"]([^'\"]+)['\"]", line)
-                if pm:
-                    g_pfx = pm.group(1) or pm.group(2) or ''
-                g_auth = bool(re.search(r"middleware\s*\([^)]*['\"]auth(?::[\w-]+)?['\"]", line))
-                g_perms = re.findall(r"(?:can|role|permission):([A-Za-z0-9_.:-]+)", line)
-                if '{' in line:
-                    group_stack.append((depth + 1, g_pfx, g_auth, g_perms))
-
-            # Active inherited context from group_stack
-            cur_pfx = default_pfx
-            cur_auth = False
-            cur_perms = []
-            for _, gp, ga, gpr in group_stack:
-                if gp:
-                    cur_pfx = _join_path(cur_pfx, gp)
-                if ga:
-                    cur_auth = True
-                for p in gpr:
-                    if p not in cur_perms:
-                        cur_perms.append(p)
-
-            # Route::apiResource('orders', ...) or Route::resource(...)
-            rm = re.search(r"Route::(apiResource|resource)\s*\(\s*['\"]([^'\"]+)['\"]", line)
-            if rm:
-                res_name = rm.group(2).strip('/')
-                res_base = _join_path(cur_pfx, res_name)
-                line_auth = cur_auth or bool(re.search(r"middleware\s*\([^)]*['\"]auth(?::[\w-]+)?['\"]", line))
-                line_perms = list(cur_perms)
-                for p in re.findall(r"(?:can|role|permission):([A-Za-z0-9_.:-]+)", line):
-                    if p not in line_perms:
-                        line_perms.append(p)
-                perm_str = ' | '.join(line_perms) if line_perms else None
-                for meth, sub in [('GET', ''), ('POST', ''), ('GET', '/{id}'), ('PUT', '/{id}'), ('DELETE', '/{id}')]:
-                    full = _join_path(res_base, sub)
-                    if f"{meth}:{full}" not in seen:
-                        seen.add(f"{meth}:{full}")
-                        eps.append({'method': meth, 'path': full, 'auth': bool(line_auth or perm_str),
-                                    'permission': perm_str, 'description': _infer_desc(meth, full, name)})
-            else:
-                dm = re.search(r"Route::(get|post|put|patch|delete)\s*\(\s*['\"]([^'\"]*)['\"]", line, re.IGNORECASE)
-                if dm:
-                    meth = dm.group(1).upper()
-                    full = _join_path(cur_pfx, dm.group(2))
-                    line_auth = cur_auth or bool(re.search(r"middleware\s*\([^)]*['\"]auth(?::[\w-]+)?['\"]", line))
-                    line_perms = list(cur_perms)
-                    for p in re.findall(r"(?:can|role|permission):([A-Za-z0-9_.:-]+)", line):
-                        if p not in line_perms:
-                            line_perms.append(p)
-                    perm_str = ' | '.join(line_perms) if line_perms else None
-                    if f"{meth}:{full}" not in seen:
-                        seen.add(f"{meth}:{full}")
-                        eps.append({'method': meth, 'path': full, 'auth': bool(line_auth or perm_str),
-                                    'permission': perm_str, 'description': _infer_desc(meth, full, name)})
-
-            depth += line.count('{') - line.count('}')
-            while group_stack and depth < group_stack[-1][0]:
-                group_stack.pop()
-
-        if eps:
-            bp = _common_path_prefix([e['path'] for e in eps])
-            for e in eps:
-                rel_p = e['path'][len(bp):] if bp != '/' and e['path'].startswith(bp) else e['path']
-                e['path'] = rel_p or '/'
-            modules.append({
-                'id': mid, 'name': name, 'basePath': bp,
-                'description': f"{name} Laravel routes — {len(eps)} endpoint(s)",
-                'color': _color(mid, idx), 'icon': _icon(mid), 'files': [rel],
-                'permissions': sorted(set(e['permission'] for e in eps if e.get('permission'))),
-                'endpoints': eps,
-            })
+    modules = []
+    for idx, key in enumerate(order):
+        g = groups[key]
+        name = key.replace('-', ' ').replace('_', ' ').title()
+        bp = _common_path_prefix([e['path'] for e in g['eps']])
+        for e in g['eps']:
+            rp = e['path'][len(bp):] if bp != '/' and e['path'].startswith(bp) else e['path']
+            e['path'] = rp or '/'
+            e['description'] = _infer_desc(e['method'], e['path'], name)
+        mid = re.sub(r'[^a-z0-9_]+', '_', key.lower())
+        modules.append({
+            'id': mid, 'name': name, 'basePath': bp,
+            'description': f"{name} Laravel routes — {len(g['eps'])} endpoint(s)",
+            'color': _color(mid, idx), 'icon': _icon(mid), 'files': g['files'],
+            'permissions': sorted(set(e['permission'] for e in g['eps'] if e.get('permission'))),
+            'endpoints': g['eps'],
+        })
     return modules
+
+_PHP_FACADES = {'Route', 'DB', 'Cache', 'Log', 'Auth', 'Storage', 'Config', 'Http', 'Str', 'Arr', 'File', 'Hash', 'Event',
+                'Carbon', 'Validator', 'Schema', 'Gate', 'Mail', 'Queue', 'Redirect', 'Response', 'Session', 'URL', 'View',
+                'Artisan', 'Bus', 'Crypt', 'Broadcast', 'Password', 'Request', 'App', 'Cookie', 'Lang', 'Notification'}
+
+def _php_model_names(root):
+    names = set()
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _GENERATED_DIRS and d not in ('storage', 'tests', 'test')]
+        if 'Models' in r.replace('\\', '/').split('/'):
+            for f in fls:
+                if f.endswith('.php'):
+                    names.add(f[:-4])
+    return names
+
+def _scan_sql_php(root, modules=None):
+    """Eloquent model calls, DB::table() builders and raw DB::select() SQL from app/**.php."""
+    models = _php_model_names(root)
+    queries, seen = [], set()
+    op_re = r'(?:query|where|whereIn|with|find|findOrFail|first|firstOrCreate|updateOrCreate|create|all|latest|paginate|count|pluck|insert|upsert|destroy|select|orderBy|has|whereHas)'
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _GENERATED_DIRS and d not in ('storage', 'tests', 'test', 'routes', 'config', 'database', 'resources', 'public')]
+        for f in sorted(fls):
+            if not f.endswith('.php'):
+                continue
+            fp = os.path.join(r, f)
+            rel = os.path.relpath(fp, root).replace('\\', '/')
+            code = _py_strip_comments(_js_strip_comments(_read(fp)))
+            stem = f[:-4]
+            module = re.sub(r'(Repository|Service|Controller)$', '', stem)
+            module = _camel_words(module)
+
+            def _add(label, fn, purpose, qtype, tables, stmt):
+                key = (rel, fn, stmt)
+                if key in seen or len(queries) >= 400:
+                    return
+                seen.add(key)
+                queries.append({'label': label, 'module': module, 'function': fn, 'purpose': purpose, 'file': rel,
+                                'queryType': qtype, 'tables': tables, 'endpoints': [], 'sql': stmt.strip()})
+
+            for sm in re.finditer(r"DB::(?:select|insert|update|delete|statement|unprepared)\s*\(\s*(['\"])([\s\S]*?)\1", code):
+                sql = sm.group(2).strip()
+                if _looks_like_sql(sql):
+                    tables = _sql_tables(sql)
+                    verb = re.match(r'\s*\(?\s*(\w+)', sql).group(1).upper()
+                    _add(f"{verb} {tables[0] if tables else stem}", f"{stem}::raw", 'Raw SQL via DB facade', 'sql', tables, sql)
+            for tm in re.finditer(r"DB::table\s*\(\s*['\"](\w+)['\"]\s*\)", code):
+                _add(f"QUERY {tm.group(1)}", f"{stem}::DB::table({tm.group(1)})", 'Laravel query builder', 'query-builder', [tm.group(1)], f"DB::table('{tm.group(1)}')")
+            if models:
+                for em in re.finditer(r'\b([A-Z][A-Za-z0-9_]*)::' + op_re + r'\s*\(', code):
+                    model = em.group(1)
+                    if model in _PHP_FACADES or model not in models:
+                        continue
+                    op = re.match(r'[A-Za-z0-9_]+::(\w+)', em.group(0)).group(1)
+                    _add(f"ELOQUENT {op} {model}", f"{model}::{op}()", f"Eloquent {op} on {model}", 'eloquent',
+                         [re.sub(r'(?<!^)(?=[A-Z])', '_', model).lower() + 's'], f"{model}::{op}(...)")
+    return queries
+
+_PHP_TYPE_MAP = {'int': 'integer', 'integer': 'integer', 'float': 'number', 'double': 'number', 'decimal': 'number',
+                 'bool': 'boolean', 'boolean': 'boolean', 'array': 'array', 'string': 'string'}
+
+def _scan_php_schemas(root):
+    """Eloquent models ($fillable / $casts / @property) and FormRequest rules() as schemas."""
+    schemas = []
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _GENERATED_DIRS and d not in ('storage', 'tests', 'test', 'database')]
+        norm = r.replace('\\', '/')
+        if '/app' not in norm + '/' and not norm.endswith('app'):
+            continue
+        for f in sorted(fls):
+            if not f.endswith('.php'):
+                continue
+            fp = os.path.join(r, f)
+            raw = _read(fp)
+            rel = os.path.relpath(fp, root).replace('\\', '/')
+            cm = re.search(r'\bclass\s+([A-Z]\w*)\s+extends\s+(\w+)', raw)
+            if not cm:
+                continue
+            cname, parent = cm.group(1), cm.group(2)
+            fields, seen = [], set()
+            if parent in ('Model', 'Authenticatable', 'Pivot', 'BaseModel'):
+                for pm in re.finditer(r'@property(?:-read|-write)?\s+([\w|\\\[\]?]+)\s+\$(\w+)', raw):
+                    t = pm.group(1).split('|')[0].lstrip('?').lower().rstrip('[]')
+                    if pm.group(2) not in seen:
+                        seen.add(pm.group(2)); fields.append({'name': pm.group(2), 'type': t})
+                fm = re.search(r'\$fillable\s*=\s*\[([^\]]*)\]', raw)
+                if fm:
+                    for n in re.findall(r"['\"](\w+)['\"]", fm.group(1)):
+                        if n not in seen:
+                            seen.add(n); fields.append({'name': n, 'type': 'string'})
+                cs = re.search(r'\$casts\s*=\s*\[([^\]]*)\]|function\s+casts\s*\([^)]*\)[^{]*\{\s*return\s*\[([^\]]*)\]', raw)
+                if cs:
+                    for n, t in re.findall(r"['\"](\w+)['\"]\s*=>\s*['\"]?([\w:\\]+)", cs.group(1) or cs.group(2) or ''):
+                        if n not in seen:
+                            seen.add(n); fields.append({'name': n, 'type': t})
+            elif parent == 'FormRequest':
+                rm = re.search(r'function\s+rules\s*\([^)]*\)[^{]*\{([\s\S]*?)\n\s{0,8}\}', raw)
+                if rm:
+                    for n, rule in re.findall(r"['\"]([\w.*]+)['\"]\s*=>\s*([^\n]+)", rm.group(1)):
+                        if n.endswith('.*') or n in seen:
+                            continue
+                        low = rule.lower()
+                        t = 'integer' if 'integer' in low else ('boolean' if 'boolean' in low else ('number' if 'numeric' in low else ('array' if 'array' in low else 'string')))
+                        seen.add(n); fields.append({'name': n, 'type': t})
+            else:
+                continue
+            if fields:
+                schemas.append({'name': cname, 'source': rel, 'fields': fields[:20]})
+    return schemas
+
+def _scan_sql_go(root, modules=None):
+    """SQL string literals (raw backtick or quoted) inside Go sources, attributed to the enclosing func."""
+    queries, seen = [], set()
+    for r, dirs, fls in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _GENERATED_DIRS and d not in ('test', 'tests', 'web', 'frontend')]
+        for f in sorted(fls):
+            if not f.endswith('.go') or f.endswith('_test.go') or _is_generated_file(f):
+                continue
+            fp = os.path.join(r, f)
+            raw = _read(fp)
+            if not re.search(r'\b(?:SELECT|INSERT|UPDATE|DELETE|WITH)\b', raw, re.IGNORECASE):
+                continue
+            code = _js_strip_comments(raw)
+            rel = os.path.relpath(fp, root).replace('\\', '/')
+            funcs = [(m.start(), m.group(1)) for m in re.finditer(r'^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)', code, re.MULTILINE)]
+            module = _camel_words(os.path.splitext(f)[0].replace('_', ' ').title().replace(' ', ''))
+            for sm in re.finditer(r'`([^`]*)`|"((?:[^"\\\n]|\\.)*)"', code):
+                sql = (sm.group(1) if sm.group(1) is not None else sm.group(2) or '').strip()
+                if not _looks_like_sql(sql):
+                    continue
+                fn = next((n for s, n in reversed(funcs) if s < sm.start()), os.path.splitext(f)[0])
+                key = (rel, fn, sql)
+                if key in seen or len(queries) >= 400:
+                    continue
+                seen.add(key)
+                tables = _sql_tables(sql)
+                verb = re.match(r'\s*\(?\s*(\w+)', sql).group(1).upper()
+                queries.append({'label': f"{verb} {tables[0] if tables else fn}", 'module': module, 'function': f"{fn}()",
+                                'purpose': 'SQL statement executed from Go', 'file': rel, 'queryType': 'sql',
+                                'tables': tables, 'endpoints': [], 'sql': sql})
+    return queries
 
 def _scan_rails(root):
     """Scan Ruby on Rails config/routes.rb (namespace, scope, resources, get/post/put/patch/delete)."""
@@ -2677,8 +3101,12 @@ def _scan_messaging_java(root):
 def _scan_sql_node(root, modules=None):
     """Extract real Prisma, Mongoose, TypeORM, and raw SQL queries from Node.js/TS sources."""
     queries, seen = [], set()
+    _non_models = {'Object', 'Array', 'Promise', 'JSON', 'Math', 'Number', 'String', 'Date', 'Buffer',
+                   'Router', 'Express', 'NestFactory', 'DocumentBuilder', 'SwaggerModule', 'ConfigModule',
+                   'TypeOrmModule', 'MongooseModule', 'Logger', 'Reflect', 'Symbol', 'Error', 'RegExp',
+                   'Map', 'Set', 'Console', 'Process', 'AppFactory', 'JwtService', 'HttpStatus'}
     for r, dirs, fls in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'test', 'tests', '__tests__', 'arch-wiki')]
+        dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'test', 'tests', '__tests__', 'arch-wiki') and not d.startswith('.')]
         for f in sorted(fls):
             if not f.endswith(('.ts', '.js', '.mjs', '.cjs')) or f.endswith('.d.ts') or re.search(r'\.(?:test|spec)\.', f):
                 continue
@@ -2704,13 +3132,23 @@ def _scan_sql_node(root, modules=None):
                 _add(f"PRISMA {op} {model}", f"prisma.{model}.{op}()",
                      f"Prisma ORM {op} operation on {model}", 'prisma', [model], f"prisma.{model}.{op}(...)")
 
-            # 2. Mongoose: Model.<op>(...)
+            # 2. Mongoose: Model.<op>(...) (static)
             for mm in re.finditer(r'\b([A-Z][A-Za-z0-9_]*)\.(find|findOne|findById|findByIdAndUpdate|findOneAndUpdate|findOneAndDelete|create|insertMany|updateOne|updateMany|deleteOne|deleteMany|aggregate|countDocuments)\s*\(', code):
                 model, op = mm.group(1), mm.group(2)
-                if model in ('Object', 'Array', 'Promise', 'JSON', 'Math', 'Number', 'String', 'Date', 'Buffer', 'Router', 'Express'):
+                if model in _non_models or model.endswith(('Factory', 'Builder', 'Module', 'Controller', 'Guard', 'Filter', 'Interceptor', 'Middleware', 'Pipe', 'Logger', 'Config', 'Strategy')):
                     continue
                 _add(f"MONGOOSE {op} {model}", f"{model}.{op}()",
                      f"Mongoose ODM {op} query on {model} collection", 'mongoose', [model.lower()], f"{model}.{op}(...)")
+
+            # 2b. Injected Mongoose / TypeORM repositories: this.<name>Model.<op>(...) / this.<name>Repository.<op>(...)
+            for rm in re.finditer(r'\bthis\.([a-zA-Z_]\w*?)(Model|Repository|Repo)\.(find|findOne|findOneBy|findBy|findById|findAndCount|findByIdAndUpdate|findOneAndUpdate|findOneAndDelete|save|insert|create|update|updateOne|updateMany|delete|deleteOne|deleteMany|remove|softDelete|count|countDocuments|aggregate)\s*\(', code):
+                raw_name, kind, op = rm.group(1), rm.group(2), rm.group(3)
+                if not raw_name:
+                    continue
+                qtype = 'mongoose' if kind == 'Model' else 'typeorm'
+                tbl = re.sub(r'(?<!^)(?=[A-Z])', '_', raw_name).lower()
+                _add(f"{qtype.upper()} {op} {tbl}", f"this.{raw_name}{kind}.{op}()",
+                     f"{qtype.title()} {op} operation on {tbl}", qtype, [tbl], f"this.{raw_name}{kind}.{op}(...)")
 
             # 3. TypeORM: createQueryBuilder('alias')
             for tm in re.finditer(r'\.createQueryBuilder\s*\(\s*[\'"]([^\'"]+)[\'"]\s*\)', code):
@@ -2733,7 +3171,7 @@ def _scan_sql_python(root, modules=None):
     """Extract real SQLAlchemy, Django ORM, and raw SQL queries from Python sources."""
     queries, seen = [], set()
     for r, dirs, fls in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in ('__pycache__', 'venv', '.venv', '.git', 'tests', 'test', 'migrations', 'node_modules', 'arch-wiki')]
+        dirs[:] = [d for d in dirs if d not in ('__pycache__', 'venv', '.venv', '.git', 'tests', 'test', 'migrations', 'alembic', 'node_modules', 'arch-wiki')]
         for f in sorted(fls):
             if not f.endswith('.py') or f.startswith('test_'):
                 continue
@@ -2911,23 +3349,41 @@ def _scan_schemas(root, fw=None):
                             fields.append({'name': fm.group(1), 'type': fm.group(2)})
                     _add_schema(mm.group(1), rel, fields)
 
-    # 3. Python Pydantic BaseModel & TypeScript DTOs/Schemas
+    # 3. Python Pydantic BaseModel / SQLModel (including subclasses), TypeScript DTOs, & Protobuf messages
     for r, dirs, fls in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', '__pycache__', 'venv', '.venv', 'tests', 'test', '__tests__', 'arch-wiki')]
+        dirs[:] = [d for d in dirs if d not in _GENERATED_DIRS and d not in ('tests', 'test', '__tests__')]
         for f in sorted(fls):
+            if _is_generated_file(f):
+                continue
             fp = os.path.join(r, f)
             rel = os.path.relpath(fp, root).replace('\\', '/')
             if f.endswith('.py') and not f.startswith('test_'):
                 code = _py_strip_comments(_read(fp))
-                if 'BaseModel' not in code:
+                if 'BaseModel' not in code and 'SQLModel' not in code:
                     continue
-                for cm in re.finditer(r'^class\s+([A-Z]\w*)\s*\([^)]*BaseModel[^)]*\)\s*:\s*\n((?:[ \t]+.*\n?)*)', code, re.MULTILINE):
+                class_defs = []
+                model_bases = {'BaseModel', 'SQLModel'}
+                for cm in re.finditer(r'^class\s+([A-Z]\w*)\s*\(([^)]*)\)\s*:\s*\n((?:[ \t]+.*\n?)*)', code, re.MULTILINE):
+                    cname, bases_raw, body = cm.group(1), cm.group(2), cm.group(3)
+                    base_names = [b.strip().split('.')[-1].split('=')[0].strip() for b in bases_raw.split(',') if b.strip()]
+                    class_defs.append((cname, base_names, body))
+                # Propagate inheritance within file (e.g. UserBase(SQLModel) -> UserCreate(UserBase))
+                changed = True
+                while changed:
+                    changed = False
+                    for cname, base_names, _ in class_defs:
+                        if cname not in model_bases and any(b in model_bases for b in base_names):
+                            model_bases.add(cname)
+                            changed = True
+                for cname, base_names, body in class_defs:
+                    if cname not in model_bases:
+                        continue
                     fields = []
-                    for ln in cm.group(2).splitlines():
+                    for ln in body.splitlines():
                         fm = re.match(r'^[ \t]+([a-zA-Z_]\w*)\s*:\s*([^=\n#]+)', ln)
-                        if fm and not fm.group(1).startswith('_'):
+                        if fm and not fm.group(1).startswith('_') and fm.group(1) != 'model_config':
                             fields.append({'name': fm.group(1), 'type': fm.group(2).strip()})
-                    _add_schema(cm.group(1), rel, fields)
+                    _add_schema(cname, rel, fields)
             elif re.search(r'\.(?:dto|schema|model)\.(?:ts)$', f) and not f.endswith('.d.ts'):
                 code = _js_strip_comments(_read(fp))
                 for dm in re.finditer(r'\bexport\s+(?:interface|class)\s+([A-Z]\w*)[^{]*\{([^}]*)\}', code):
@@ -2937,8 +3393,17 @@ def _scan_schemas(root, fw=None):
                         if fm:
                             fields.append({'name': fm.group(1), 'type': fm.group(2).strip()})
                     _add_schema(dm.group(1), rel, fields)
+            elif f.endswith('.proto'):
+                raw = _read(fp)
+                for mname, fields in _proto_messages(raw):
+                    _add_schema(mname, rel, fields)
 
-    return schemas[:40]
+    # 4. PHP Eloquent Models & FormRequest schemas (Laravel)
+    if fw == 'laravel':
+        for ps in _scan_php_schemas(root):
+            _add_schema(ps['name'], ps['source'], ps.get('fields', []))
+
+    return schemas[:60]
 
 
 def _scan_realtime_and_rpc(root):
@@ -2947,25 +3412,24 @@ def _scan_realtime_and_rpc(root):
     seen_ws, seen_gql, seen_grpc = set(), set(), set()
 
     for r, dirs, fls in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', 'target', 'vendor', '.git', '__pycache__', 'venv', '.venv', 'tests', 'test', '__tests__', 'arch-wiki')]
+        dirs[:] = [d for d in dirs if d not in _GENERATED_DIRS and d not in ('tests', 'test', '__tests__')]
         for f in sorted(fls):
+            if _is_generated_file(f):
+                continue
             fp = os.path.join(r, f)
             rel = os.path.relpath(fp, root).replace('\\', '/')
 
-            # 1. gRPC *.proto files
+            # 1. gRPC *.proto files (brace-balanced parser supporting nested google.api.http options)
             if f.endswith('.proto'):
-                code = _js_strip_comments(_read(fp))
-                for sm in re.finditer(r'\bservice\s+([A-Za-z_]\w*)\s*\{([^}]*)\}', code):
-                    svc_name, body = sm.group(1), sm.group(2)
-                    for rm in re.finditer(r'\brpc\s+([A-Za-z_]\w*)\s*\(\s*(stream\s+)?([A-Za-z_][\w.]*)\s*\)\s*returns\s*\(\s*(stream\s+)?([A-Za-z_][\w.]*)\s*\)', body):
-                        key = (svc_name, rm.group(1))
+                for svc_name, rpcs in _proto_services(_read(fp)):
+                    for rpc in rpcs:
+                        key = (svc_name, rpc['name'])
                         if key in seen_grpc:
                             continue
                         seen_grpc.add(key)
                         grpc_rpcs.append({
-                            'service': svc_name, 'method': rm.group(1),
-                            'request': ('stream ' if rm.group(2) else '') + rm.group(3),
-                            'response': ('stream ' if rm.group(4) else '') + rm.group(5),
+                            'service': svc_name, 'method': rpc['name'],
+                            'request': rpc['request'], 'response': rpc['response'],
                             'file': rel,
                         })
                 continue
@@ -3037,7 +3501,8 @@ def _scan_frontend(root):
     """
     fe_roots = []
     seen_roots = set()
-    skip_dirs = {'node_modules', 'dist', 'build', '.next', '.nuxt', '.angular', '.git', 'coverage', 'tests', 'test', '__tests__', 'arch-wiki'}
+    skip_dirs = {'node_modules', 'dist', 'build', '.next', '.nuxt', '.angular', '.git', 'coverage',
+                 'tests', 'test', '__tests__', 'arch-wiki', 'vendor', 'target', 'gen', 'generated', 'proto', 'storage'}
 
     frameworks, state_mgrs, ui_libs = [], [], []
     fe_dep_map = {
@@ -3126,7 +3591,7 @@ def _scan_frontend(root):
         for r, dirs, fls in os.walk(fe_root):
             dirs[:] = [d for d in dirs if d not in skip_dirs]
             for f in sorted(fls):
-                if f.endswith('.d.ts') or re.search(r'\.(?:test|spec)\.(?:ts|tsx|js|jsx)$', f):
+                if f.endswith('.d.ts') or re.search(r'\.(?:test|spec|pb)\.(?:ts|tsx|js|jsx)$', f) or f.endswith(('_pb.ts', '_pb.js')):
                     continue
                 if not f.endswith(('.ts', '.tsx', '.js', '.jsx', '.vue')):
                     continue
@@ -3165,7 +3630,7 @@ def _scan_frontend(root):
                         guards = [g.strip() for g in gm.group(1).split(',') if g.strip()] if gm else []
                         _add_route(rpath, comp, 'Angular', rel, guards=guards, lazy=bool(lc))
 
-                # 4. React Router (<Route path="..." element={<Comp />} /> & createBrowserRouter)
+                # 4. React Router (<Route>, createBrowserRouter) & TanStack Router (createFileRoute)
                 if is_react:
                     for rm in re.finditer(r"<Route\b[^>]*\bpath\s*=\s*['\"]([^'\"]+)['\"]([^>]*)>", code):
                         rpath, attrs = rm.group(1), rm.group(2)
@@ -3176,12 +3641,21 @@ def _scan_frontend(root):
                             rpath, body = bm.group(1), bm.group(2)
                             em = re.search(r'(?:Component|element)\s*:\s*<?([A-Z]\w*)', body)
                             _add_route(rpath, em.group(1) if em else 'RouteComponent', 'Next.js' if is_next else 'React', rel)
+                    if 'createFileRoute' in code or 'createLazyFileRoute' in code:
+                        for tm in re.finditer(r"create(?:Lazy)?FileRoute\s*\(\s*['\"]([^'\"]+)['\"]\s*\)\s*\(\s*\{([\s\S]{0,300}?)\}\s*\)", code):
+                            raw_p, body = tm.group(1), tm.group(2)
+                            segs = [re.sub(r'^\$(.+)$', r':\1', s) for s in raw_p.split('/') if s and not s.startswith('_')]
+                            clean_p = '/' + '/'.join(segs)
+                            cm = re.search(r'component\s*:\s*([A-Z]\w*)', body)
+                            comp = cm.group(1) if cm else ((segs[-1].lstrip(':').title() + 'Page') if segs else 'IndexPage')
+                            guards = ['beforeLoad'] if 'beforeLoad' in body else []
+                            _add_route(clean_p, comp, 'Next.js' if is_next else 'React', rel, guards=guards)
 
-                # 5. Vue Router (createRouter / routes array with path + component/meta)
-                if is_vue and ('createRouter' in code or 'VueRouter' in code or 'router' in f.lower()):
-                    for vm in re.finditer(r"\{\s*path\s*:\s*['\"]([^'\"]+)['\"]([^\{\}]{0,350}(?:\{[^}]*\})?[^\{\}]{0,120})\}", code):
+                # 5. Vue Router (createRouter / routes array with path + component/screen/meta)
+                if is_vue and ('createRouter' in code or 'VueRouter' in code or 'router' in f.lower() or 'routes' in f.lower()):
+                    for vm in re.finditer(r"\{\s*(?:name\s*:\s*['\"][^'\"]+['\"]\s*,\s*)?path\s*:\s*['\"]([^'\"]+)['\"]([^\{\}]{0,350}(?:\{[^}]*\})?[^\{\}]{0,120})\}", code):
                         rpath, body = vm.group(1), vm.group(2)
-                        cm = re.search(r'(?:component|name)\s*:\s*(?:[\'"]([^\'"]+)[\'"]|([A-Za-z_]\w*))', body)
+                        cm = re.search(r'(?:component|screen|name)\s*:\s*(?:[\'"]([^\'"]+)[\'"]|([A-Za-z_]\w*))', body)
                         comp = (cm.group(1) or cm.group(2)) if cm else 'VueView'
                         guards = []
                         if re.search(r'requiresAuth\s*:\s*true', body):
@@ -3191,11 +3665,15 @@ def _scan_frontend(root):
                             guards.extend(re.findall(r"['\"]([^'\"]+)['\"]", rm_roles.group(1)))
                         _add_route(rpath, comp, 'Nuxt' if is_nuxt else 'Vue', rel, guards=guards, lazy=('import(' in body))
 
-                # 6. Frontend HTTP API calls (Angular HttpClient, Axios, fetch, $fetch/useFetch)
-                stem = re.sub(r'\.(?:component|service|page|view|store|api|client)$', '', os.path.splitext(f)[0], flags=re.IGNORECASE)
+                # 6. Frontend HTTP API calls (Angular HttpClient, Axios, fetch, $fetch/useFetch, @hey-api/openapi-ts SDK)
+                stem = re.sub(r'\.(?:component|service|page|view|store|api|client|gen)$', '', os.path.splitext(f)[0], flags=re.IGNORECASE)
                 caller_name = stem.replace('-', ' ').replace('_', ' ').title().replace(' ', '') or 'App'
                 for cm in re.finditer(r'\b(?:this\.http|httpClient|http|api|client|axios)\.(get|post|put|patch|delete)\s*(?:<[^>]*>)?\s*\(\s*[`\'"]([^`\'"]+)[`\'"]', code):
                     _add_call(cm.group(1), cm.group(2), caller_name, rel)
+                for om in re.finditer(r'(?:\b(?:this\.http|httpClient|http|api|client|axios|__client)|\([^)]*\bclient\))\.(get|post|put|patch|delete)\s*(?:<[\s\S]{0,160}?>)?\s*\(\s*\{([\s\S]{0,450}?)\}\s*\)', code):
+                    um = re.search(r"\burl\s*:\s*[`'\"]([^`'\"]+)[`'\"]", om.group(2))
+                    if um:
+                        _add_call(om.group(1), um.group(1), caller_name, rel)
                 for fm in re.finditer(r'\b(?:\$fetch|useFetch|fetch)\s*(?:<[^>]*>)?\s*\(\s*[`\'"]([^`\'"]+)[`\'"](?:\s*,\s*\{([^}]{0,180})\})?', code):
                     url, opts = fm.group(1), fm.group(2) or ''
                     mm = re.search(r"method\s*:\s*['\"]([A-Za-z]+)['\"]", opts)
@@ -3217,13 +3695,18 @@ def _link_frontend_to_backend(frontend, modules, permissions):
     if not frontend or not frontend.get('apiCalls') or not modules:
         return
 
-    # Index backend endpoints by (METHOD, normalized_path)
+    # Index backend endpoints by (METHOD, normalized_path) and prefix-stripped fallback
     ep_map = {}
+    ep_suffix_map = {}
     for mod in modules:
         bp = mod.get('basePath', '/')
         for ep in mod.get('endpoints', []):
             full = (bp + ('' if ep.get('path') == '/' else ep.get('path', ''))).replace('//', '/')
-            ep_map[(ep.get('method', 'GET').upper(), _norm_api_path(full))] = (ep, full)
+            np_full = _norm_api_path(full)
+            m_up = ep.get('method', 'GET').upper()
+            ep_map[(m_up, np_full)] = (ep, full)
+            stripped = re.sub(r'^/api(?:/v\d+)?(?=/|$)', '', np_full) or '/'
+            ep_suffix_map.setdefault((m_up, stripped), (ep, full))
 
     usage_by_full = {}
     broken = []
@@ -3231,6 +3714,9 @@ def _link_frontend_to_backend(frontend, modules, permissions):
     for call in frontend['apiCalls']:
         m, np = call['method'], call['normalizedPath']
         hit = ep_map.get((m, np))
+        if not hit:
+            stripped_np = re.sub(r'^/api(?:/v\d+)?(?=/|$)', '', np) or '/'
+            hit = ep_suffix_map.get((m, stripped_np))
         if hit:
             ep, full = hit
             pages = ep.setdefault('pages', [])
@@ -3350,18 +3836,39 @@ def _scan_workspaces(root):
         if not os.path.isdir(p) or sub in known: continue
         if any(w['entrypoint'].startswith(sub + '/') for w in ws): continue   # its sub-packages were found
         t = 'backend' if sub in ('backend','api') else 'frontend'
-        port = 3000 if t == 'backend' else 80
+        entry_candidates = (
+            ['app/main.py', 'main.py', 'manage.py', 'public/index.php', 'artisan',
+             'cmd/main.go', 'main.go', 'Program.cs', 'src/main.rs', 'src/main.ts', 'src/index.ts']
+            if t == 'backend' else ['src/main.tsx', 'src/main.ts', 'src/index.tsx', 'src/index.ts']
+        )
+        found_entry = next((c for c in entry_candidates if os.path.isfile(os.path.join(p, c))), 'src/index.ts')
+        port = 80 if t == 'frontend' else (8000 if found_entry.endswith(('.py', '.php')) or found_entry == 'artisan' else (8080 if found_entry.endswith(('.go', '.rs')) else (5000 if found_entry.endswith('.cs') else 3000)))
         env = os.path.join(p, '.env')
         if os.path.isfile(env):
             pm = re.search(r'^PORT\s*=\s*(\d+)', open(env,encoding='utf-8',errors='ignore').read(), re.MULTILINE)
             if pm: port = int(pm.group(1))
         ws.append({'id':sub,'name':sub,'type':t,
             'description':f"{sub.title()} {'REST API' if t=='backend' else 'UI'}",
-            'port':port,'entrypoint':f"{sub}/src/index.ts"})
+            'port':port,'entrypoint':f"{sub}/{found_entry}"})
     if ws:
+        if all(w.get('type') == 'frontend' for w in ws):
+            root_probes = [
+                ('go.mod', 'cmd/memos/main.go', 'main.go', 8080, 'Go API'),
+                ('artisan', 'public/index.php', 'artisan', 8000, 'Laravel API'),
+                ('Cargo.toml', 'src/main.rs', 'Cargo.toml', 8080, 'Rust API'),
+                ('Gemfile', 'config/routes.rb', 'Gemfile', 3000, 'Rails API'),
+                ('pyproject.toml', 'app/main.py', 'main.py', 8000, 'Python API'),
+            ]
+            for marker, ep1, ep2, bport, bdesc in root_probes:
+                if os.path.isfile(os.path.join(root, marker)):
+                    ep = ep1 if os.path.isfile(os.path.join(root, ep1)) else (ep2 if os.path.isfile(os.path.join(root, ep2)) else marker)
+                    ws.insert(0, {'id': 'api', 'name': 'api', 'type': 'backend',
+                                  'description': bdesc, 'port': bport, 'entrypoint': ep})
+                    break
         return ws
     # Single-app fallback: derive entrypoint from package.json "main" or existing files
     default_entry = 'src/index.ts'
+    default_port = 3000
     pkg_path = os.path.join(root, 'package.json')
     if os.path.isfile(pkg_path):
         try:
@@ -3371,13 +3878,20 @@ def _scan_workspaces(root):
         except Exception:
             pass
     if not os.path.isfile(os.path.join(root, default_entry)):
-        default_entry = next(
-            (c for c in ('src/index.ts', 'src/main.ts', 'src/index.js', 'src/main.js', 'index.ts', 'index.js')
-             if os.path.isfile(os.path.join(root, c))),
-            default_entry
-        )
+        entry_probes = [
+            ('src/index.ts', 3000), ('src/main.ts', 3000), ('src/index.js', 3000), ('src/main.js', 3000),
+            ('index.ts', 3000), ('index.js', 3000),
+            ('public/index.php', 8000), ('artisan', 8000),
+            ('app/main.py', 8000), ('main.py', 8000), ('manage.py', 8000),
+            ('cmd/memos/main.go', 8080), ('main.go', 8080), ('go.mod', 8080),
+            ('Program.cs', 5000), ('config/routes.rb', 3000), ('src/main.rs', 8080),
+        ]
+        for cand, cport in entry_probes:
+            if os.path.isfile(os.path.join(root, cand)):
+                default_entry, default_port = cand, cport
+                break
     return [{'id':'api','name':'api','type':'backend',
-        'description':'Main REST API','port':3000,'entrypoint':default_entry}]
+        'description':'Main REST API','port':default_port,'entrypoint':default_entry}]
 
 def _scan_core_layer(root, fw, build_file=None):
     sec, mid, svc = [], [], []
@@ -3429,7 +3943,7 @@ def _scan_core_layer(root, fw, build_file=None):
         if 'xss-clean' in deps or 'express-mongo-sanitize' in deps: sec.append({"name": "Input Sanitization", "file": "package.json", "description": "XSS & NoSQL query injection sanitization"})
 
         for r, dirs, fls in os.walk(root):
-            dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'test', 'tests', '__tests__', 'arch-wiki')]
+            dirs[:] = [d for d in dirs if d not in ('node_modules', 'dist', 'build', '.git', 'test', 'tests', '__tests__', 'arch-wiki') and not d.startswith('.')]
             norm_r = r.replace('\\', '/')
             for f in sorted(fls):
                 if not (f.endswith('.ts') or f.endswith('.js')) or f.endswith('.d.ts'): continue
@@ -3447,11 +3961,11 @@ def _scan_core_layer(root, fw, build_file=None):
                     svc.append({"name": name_clean, "file": rel, "description": f"Core service module ({f})", "exports": [name_clean]})
 
     elif fw in ('fastapi', 'django', 'flask'):
-        for r, _, fls in os.walk(root):
+        for r, dirs, fls in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in ('__pycache__', 'venv', '.venv', '.git', 'tests', 'test', 'alembic', 'migrations', 'node_modules', 'arch-wiki')]
             norm_r = r.replace('\\', '/')
-            if any(x in norm_r for x in ['/__pycache__/', '/venv/', '/.git/', '/tests/']): continue
-            for f in fls:
-                if not f.endswith('.py'): continue
+            for f in sorted(fls):
+                if not f.endswith('.py') or f.startswith('test_'): continue
                 rf = os.path.join(r, f)
                 rel = os.path.relpath(rf, root).replace('\\', '/')
                 txt = open(rf, encoding='utf-8', errors='ignore').read()
@@ -3460,25 +3974,31 @@ def _scan_core_layer(root, fw, build_file=None):
                 if 'OAuth2' in txt or 'CORSMiddleware' in txt or 'jwt' in txt or 'security' in f or 'auth' in f:
                     sec.append({"name": name_clean, "file": rel, "description": "Security & Authentication module"})
 
-                if 'middleware' in norm_r or 'Middleware' in f or 'BaseHTTPMiddleware' in txt:
+                if 'middleware' in norm_r.lower() or 'Middleware' in f or 'BaseHTTPMiddleware' in txt:
                     mid.append({"name": name_clean, "file": rel, "description": f"HTTP Middleware component ({f})", "guards": ["Request Pipeline"]})
 
-                if 'service' in norm_r or 'crud' in norm_r or 'models' in f or 'repository' in norm_r or 'SessionLocal' in txt:
+                if 'service' in norm_r.lower() or 'crud' in norm_r.lower() or 'models' in f or 'repository' in norm_r.lower() or 'SessionLocal' in txt:
                     svc.append({"name": name_clean, "file": rel, "description": f"Data service / Model repository ({f})", "exports": [name_clean]})
 
     else:
-        for r, _, fls in os.walk(root):
-            norm_r = r.replace('\\', '/')
-            if any(x in norm_r for x in ['/target/', '/vendor/', '/node_modules/', '/.git/', '/bin/', '/obj/']): continue
-            for f in fls:
+        code_exts = ('.go', '.php', '.rb', '.rs', '.cs', '.py', '.ts', '.tsx', '.js', '.jsx')
+        _svc_name_re = re.compile(r'(?:^|[_.\-/])(service|repository|repo|db|store)(?:$|[_.\-/])', re.IGNORECASE)
+        for r, dirs, fls in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in _GENERATED_DIRS and d not in ('tests', 'test', '__tests__', 'storage') and not d.startswith('.')]
+            norm_r_low = r.replace('\\', '/').lower()
+            for f in sorted(fls):
+                if not f.endswith(code_exts) or f.endswith(('_test.go', '.d.ts')) or _is_generated_file(f):
+                    continue
+                if re.search(r'\.(?:test|spec)\.', f):
+                    continue
                 rf = os.path.join(r, f)
                 rel = os.path.relpath(rf, root).replace('\\', '/')
                 fl = f.lower()
                 if 'security' in fl or 'auth' in fl or 'oauth' in fl or 'jwt' in fl:
                     sec.append({"name": f, "file": rel, "description": f"Security & Auth component ({f})"})
-                elif 'middleware' in norm_r or 'filter' in fl or 'interceptor' in fl or 'guard' in fl:
+                elif '/middleware' in norm_r_low or 'filter' in fl or 'interceptor' in fl or 'guard' in fl:
                     mid.append({"name": f, "file": rel, "description": f"Request Middleware / Filter ({f})", "guards": ["Request Pipeline"]})
-                elif 'service' in norm_r or 'repository' in norm_r or ('service' in fl or 'repo' in fl or 'db' in fl):
+                elif '/service' in norm_r_low or '/repository' in norm_r_low or _svc_name_re.search(fl):
                     svc.append({"name": f, "file": rel, "description": f"Service / Data Layer component ({f})", "exports": [f]})
 
     if not sec:
@@ -3516,11 +4036,14 @@ def _build_sys_diagram(modules, infrastructure):
         {'id': 'web_client', 'label': 'Web Application / Client', 'type': 'app'},
         {'id': 'mobile_client', 'label': 'Mobile App / API Consumer', 'type': 'app'}
     ]
-    api_nodes = []
+    api_nodes, seen_api = [], set()
     if modules:
         for m in modules:
             m_name = m.get('name', 'API Module')
-            m_id = f"mod_{re.sub(r'[^a-zA-Z0-9_]', '_', m_name.lower())}"
+            m_id = f"mod_{re.sub(r'[^a-zA-Z0-9_]', '_', (m.get('id') or m_name).lower())}"
+            if m_id in seen_api:
+                continue
+            seen_api.add(m_id)
             api_nodes.append({'id': m_id, 'label': f"{m_name} Module", 'type': 'app'})
     if not api_nodes:
         api_nodes.append({'id': 'api_server', 'label': 'REST API Gateway / Server', 'type': 'app'})
@@ -3905,6 +4428,13 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
         modules = _scan_flask(root)
     elif fw == 'go':
         modules = _scan_go(root)
+        proto_mods = _scan_proto_http_modules(root)
+        if proto_mods:
+            existing_ids = {m['id'] for m in modules}
+            for pm in proto_mods:
+                if pm['id'] not in existing_ids:
+                    modules.append(pm)
+                    existing_ids.add(pm['id'])
     elif fw == 'dotnet':
         modules = _scan_dotnet(root)
     elif fw == 'laravel':
@@ -3957,6 +4487,16 @@ def init_architecture(target_root=None, placeholder_sql=False, skip_overrides=Fa
         sql_queries = real_sql if real_sql else _placeholder_sql(modules, fw)
         if real_sql:
             print(f"[arch-wiki] SQL/ORM: {len(real_sql)} quer{'y' if len(real_sql) == 1 else 'ies'} extracted from Python sources")
+    elif fw == 'laravel' and not placeholder_sql:
+        real_sql = _scan_sql_php(root, modules)
+        sql_queries = real_sql if real_sql else _placeholder_sql(modules, fw)
+        if real_sql:
+            print(f"[arch-wiki] SQL/ORM: {len(real_sql)} quer{'y' if len(real_sql) == 1 else 'ies'} extracted from PHP/Eloquent sources")
+    elif fw == 'go' and not placeholder_sql:
+        real_sql = _scan_sql_go(root, modules)
+        sql_queries = real_sql if real_sql else _placeholder_sql(modules, fw)
+        if real_sql:
+            print(f"[arch-wiki] SQL: {len(real_sql)} quer{'y' if len(real_sql) == 1 else 'ies'} extracted from Go sources")
     else:
         sql_queries = _placeholder_sql(modules, fw)
 
@@ -4484,6 +5024,49 @@ def _scan_prerequisites(root, fw, infrastructure, workspaces, java_info=None):
             "command": "python -m venv venv && source venv/bin/activate && pip install -r requirements.txt",
             "description": "Initialize virtual environment and install dependencies."
         })
+    elif fw == 'laravel':
+        setup_steps.append({
+            "step": step_num,
+            "title": "Install PHP & Frontend Dependencies",
+            "command": "composer install && npm install",
+            "description": "Install Composer PHP packages and build frontend assets."
+        })
+    elif fw == 'go':
+        setup_steps.append({
+            "step": step_num,
+            "title": "Download Go Modules",
+            "command": "go mod download",
+            "description": "Download Go module dependencies declared in go.mod."
+        })
+    elif fw == 'dotnet':
+        setup_steps.append({
+            "step": step_num,
+            "title": "Restore .NET Packages",
+            "command": "dotnet restore",
+            "description": "Restore NuGet dependencies for the ASP.NET Core solution."
+        })
+    elif fw == 'rails':
+        setup_steps.append({
+            "step": step_num,
+            "title": "Install Ruby Gems",
+            "command": "bundle install",
+            "description": "Install Ruby gems declared in Gemfile."
+        })
+    elif fw == 'rust':
+        setup_steps.append({
+            "step": step_num,
+            "title": "Fetch & Build Cargo Crates",
+            "command": "cargo build",
+            "description": "Download crates and compile the Rust project."
+        })
+    elif fw in ('angular', 'nextjs', 'react', 'nuxt', 'vue'):
+        install_cmd = {'pnpm': 'pnpm install', 'yarn': 'yarn install', 'npm': 'npm install'}[pkg_mgr]
+        setup_steps.append({
+            "step": step_num,
+            "title": "Install Frontend Dependencies",
+            "command": install_cmd,
+            "description": "Install frontend dependencies defined in package.json."
+        })
     step_num += 1
 
     # Step 4: Database Migrations & Seeds
@@ -4522,7 +5105,39 @@ def _scan_prerequisites(root, fw, infrastructure, workspaces, java_info=None):
                 "description": "Execute database schema migrations and populate initial seed records."
             })
             step_num += 1
-    else:
+    elif fw == 'laravel':
+        setup_steps.append({
+            "step": step_num,
+            "title": "Run Artisan Migrations & Seeds",
+            "command": "php artisan migrate --seed",
+            "description": "Apply Laravel database migrations and seed initial records."
+        })
+        step_num += 1
+    elif fw == 'django':
+        setup_steps.append({
+            "step": step_num,
+            "title": "Run Django Migrations",
+            "command": "python manage.py migrate",
+            "description": "Apply Django ORM database migrations."
+        })
+        step_num += 1
+    elif fw == 'dotnet':
+        setup_steps.append({
+            "step": step_num,
+            "title": "Apply EF Core Migrations",
+            "command": "dotnet ef database update",
+            "description": "Apply Entity Framework Core database migrations."
+        })
+        step_num += 1
+    elif fw == 'rails':
+        setup_steps.append({
+            "step": step_num,
+            "title": "Run Rails Database Migrations",
+            "command": "bin/rails db:migrate",
+            "description": "Apply ActiveRecord database migrations."
+        })
+        step_num += 1
+    elif fw in ('fastapi', 'flask'):
         setup_steps.append({
             "step": step_num,
             "title": "Run Schema Migrations & Database Seeds",
@@ -4534,7 +5149,7 @@ def _scan_prerequisites(root, fw, infrastructure, workspaces, java_info=None):
     # Step 5: Boot Application Development Server
     if fw in ('spring', 'java'):
         run_cmd = "./gradlew bootRun" if gradle else "./mvnw spring-boot:run"
-    elif fw in ('express', 'nestjs', 'fastify'):
+    elif fw in ('express', 'nestjs', 'fastify', 'angular', 'nextjs', 'react', 'nuxt', 'vue'):
         run_pfx = {'pnpm': 'pnpm', 'yarn': 'yarn', 'npm': 'npm run'}[pkg_mgr]
         if 'dev' in pkg_scripts:
             run_cmd = f"{run_pfx} dev"
@@ -4544,6 +5159,20 @@ def _scan_prerequisites(root, fw, infrastructure, workspaces, java_info=None):
             run_cmd = f"{pkg_mgr} start"
         else:
             run_cmd = f"{run_pfx} dev"
+    elif fw == 'laravel':
+        run_cmd = "php artisan serve"
+    elif fw == 'go':
+        run_cmd = "go run ."
+    elif fw == 'dotnet':
+        run_cmd = "dotnet run"
+    elif fw == 'rails':
+        run_cmd = "bin/rails server"
+    elif fw == 'rust':
+        run_cmd = "cargo run"
+    elif fw == 'django':
+        run_cmd = "python manage.py runserver"
+    elif fw == 'flask':
+        run_cmd = "flask run --debug"
     else:
         run_cmd = "uvicorn main:app --reload"
     setup_steps.append({
